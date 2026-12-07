@@ -50,6 +50,26 @@ final class AudioDeviceMonitorTests: XCTestCase {
         XCTAssertEqual(changes, 0)
     }
 
+    func testBurstOfNotificationsIsCoalescedIntoOneRefresh() {
+        let system = MockAudioSystem()
+        system.devices = [.mock(1, "speakers")]
+        let scheduler = ManualScheduler()
+        let monitor = AudioDeviceMonitor(system: system, scheduler: scheduler, refreshDelay: 0.075)
+        var changes = 0
+        monitor.onChange = { changes += 1 }
+        let readsAfterInit = system.deviceReads
+
+        system.devices.append(.mock(2, "headphones"))
+        for _ in 0..<5 { system.notifyDevices() }
+        XCTAssertEqual(system.deviceReads, readsAfterInit, "nothing read until the delay passes")
+
+        scheduler.advance(by: 0.075)
+
+        XCTAssertEqual(system.deviceReads, readsAfterInit + 1)
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(monitor.deviceUIDs, ["speakers", "headphones"])
+    }
+
     func testStopsObservingWhenReleased() {
         let system = MockAudioSystem()
         var monitor: AudioDeviceMonitor? = AudioDeviceMonitor(system: system)
@@ -152,6 +172,22 @@ final class AudioProcessMonitorTests: XCTestCase {
         XCTAssertEqual(AudioProcessMonitor.groupByApp(processes, appName: { $0.bundleID }).map(\.bundleID), ["com.spotify.client"])
     }
 
+    func testProcessNotificationsAreCoalesced() {
+        let system = MockAudioSystem()
+        let scheduler = ManualScheduler()
+        let monitor = AudioProcessMonitor(system: system, ownPID: 999, appName: { $0.bundleID }, scheduler: scheduler)
+        var changes = 0
+        monitor.onChange = { changes += 1 }
+        let readsAfterInit = system.processReads
+
+        system.processes = [.mock(10, pid: 100, "com.spotify.client")]
+        for _ in 0..<10 { system.notifyProcesses() }
+        scheduler.advance(by: 1)
+
+        XCTAssertEqual(system.processReads, readsAfterInit + 1)
+        XCTAssertEqual(changes, 1)
+    }
+
     func testExcludesHelpersOfOwnApp() {
         let system = MockAudioSystem()
         system.processes = [AudioProcess(objectID: 10, pid: 500, bundleID: "x.helper", isRunningOutput: true,
@@ -180,6 +216,28 @@ final class AppOwnerResolverTests: XCTestCase {
         XCTAssertFalse(AppOwnerResolver.isUserApp(policy: .accessory, bundlePath: "/System/Library/CoreServices/ControlCenter.app"))
         XCTAssertFalse(AppOwnerResolver.isUserApp(policy: .accessory, bundlePath: nil))
         XCTAssertFalse(AppOwnerResolver.isUserApp(policy: .prohibited, bundlePath: "/Applications/Daemon.app"))
+    }
+
+    @MainActor
+    func testUnknownAppIsNotCachedSoItIsResolvedAgainLater() {
+        var known = false
+        var lookups = 0
+        let resolver = AppOwnerResolver { _ in
+            lookups += 1
+            return known ? .init(policy: .regular, bundlePath: "/Applications/Late.app") : nil
+        }
+
+        XCTAssertFalse(resolver.owner(pid: 4242, bundleID: "com.example.late").isUserApp)
+        XCTAssertTrue(resolver.cachedPIDs.isEmpty, "an app NSRunningApplication does not know yet is not cached")
+
+        known = true
+        XCTAssertTrue(resolver.owner(pid: 4242, bundleID: "com.example.late").isUserApp)
+        XCTAssertEqual(resolver.cachedPIDs, [4242])
+        _ = resolver.owner(pid: 4242, bundleID: "com.example.late")
+        XCTAssertEqual(lookups, 2, "cached once known")
+
+        resolver.removeAll()
+        XCTAssertTrue(resolver.cachedPIDs.isEmpty)
     }
 
     @MainActor

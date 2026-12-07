@@ -15,10 +15,12 @@ final class MockAudioSystem: AudioSystem {
 
     var deviceObserverCount: Int { deviceHandlers.count }
     var processObserverCount: Int { processHandlers.count }
+    private(set) var processReads = 0
+    private(set) var deviceReads = 0
 
-    func outputDevices() -> [AudioOutputDevice] { devices }
+    func outputDevices() -> [AudioOutputDevice] { deviceReads += 1; return devices }
     func defaultOutputDeviceUID() -> String? { defaultUID }
-    func audioProcesses() -> [AudioProcess] { processes }
+    func audioProcesses() -> [AudioProcess] { processReads += 1; return processes }
 
     func observeDevices(_ handler: @escaping @MainActor () -> Void) -> AudioObservation {
         let token = takeToken()
@@ -73,28 +75,55 @@ final class MockRouteFactory: AudioRouteFactory {
     final class Route: ActiveAudioRoute {
         let bundleID: String
         let deviceUID: String
-        let processObjectIDs: [AudioObjectID]
+        private(set) var processObjectIDs: [AudioObjectID]
         private(set) var isStopped = false
+        private(set) var updateCount = 0
+        var failUpdate = false
+        let interrupt: @MainActor () -> Void
+        /// Order in which routes were started and stopped, shared with the factory.
+        private let log: (String) -> Void
 
-        init(bundleID: String, deviceUID: String, processObjectIDs: [AudioObjectID]) {
+        init(bundleID: String, deviceUID: String, processObjectIDs: [AudioObjectID],
+             interrupt: @escaping @MainActor () -> Void, log: @escaping (String) -> Void) {
             self.bundleID = bundleID
             self.deviceUID = deviceUID
             self.processObjectIDs = processObjectIDs
+            self.interrupt = interrupt
+            self.log = log
         }
 
-        func stop() { isStopped = true }
+        func stop() {
+            if !isStopped { log("stop \(bundleID) \(deviceUID)") }
+            isStopped = true
+        }
+
+        func updateProcesses(_ processObjectIDs: [AudioObjectID]) throws {
+            if failUpdate { throw Failure() }
+            updateCount += 1
+            self.processObjectIDs = processObjectIDs
+        }
     }
 
     struct Failure: Error {}
 
     private(set) var started: [Route] = []
+    private(set) var events: [String] = []
+    private(set) var startAttempts = 0
     var failingDeviceUIDs: Set<String> = []
+    var failUpdates = false
 
     var running: [Route] { started.filter { !$0.isStopped } }
 
-    func startRoute(bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice) throws -> ActiveAudioRoute {
+    func startRoute(
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice,
+        onInterrupted: @escaping @MainActor () -> Void
+    ) throws -> ActiveAudioRoute {
+        startAttempts += 1
         if failingDeviceUIDs.contains(device.uid) { throw Failure() }
-        let route = Route(bundleID: bundleID, deviceUID: device.uid, processObjectIDs: processObjectIDs)
+        let route = Route(bundleID: bundleID, deviceUID: device.uid, processObjectIDs: processObjectIDs,
+                          interrupt: onInterrupted, log: { [weak self] in self?.events.append($0) })
+        route.failUpdate = failUpdates
+        events.append("start \(bundleID) \(device.uid)")
         started.append(route)
         return route
     }
@@ -148,4 +177,43 @@ final class MockLoginItemService: LoginItemService {
     }
 
     func openSystemSettings() { openedSettings = true }
+}
+
+/// A scheduler whose clock only moves when the test calls `advance(by:)`.
+@MainActor
+final class ManualScheduler: Scheduler {
+    private struct Entry {
+        let id: Int
+        let fireAt: TimeInterval
+        let action: @MainActor () -> Void
+    }
+
+    private(set) var now: TimeInterval = 1000
+    private var entries: [Entry] = []
+    private var nextID = 0
+
+    var pendingCount: Int { entries.count }
+    /// Delays of the pending tasks, from now, soonest first.
+    var pendingDelays: [TimeInterval] { entries.map { $0.fireAt - now }.sorted() }
+
+    @discardableResult
+    func schedule(after delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> ScheduledTask {
+        nextID += 1
+        let id = nextID
+        entries.append(Entry(id: id, fireAt: now + delay, action: action))
+        return ScheduledTask { [weak self] in
+            MainActor.assumeIsolated { self?.entries.removeAll { $0.id == id } }
+        }
+    }
+
+    /// Moves the clock forward, running every task that comes due, in order.
+    func advance(by seconds: TimeInterval) {
+        let target = now + seconds
+        while let next = entries.filter({ $0.fireAt <= target }).min(by: { ($0.fireAt, $0.id) < ($1.fireAt, $1.id) }) {
+            entries.removeAll { $0.id == next.id }
+            now = max(now, next.fireAt)
+            next.action()
+        }
+        now = target
+    }
 }

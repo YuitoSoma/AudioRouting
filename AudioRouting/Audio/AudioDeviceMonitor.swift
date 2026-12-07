@@ -13,17 +13,22 @@ final class AudioDeviceMonitor {
 
     @ObservationIgnored private let system: AudioSystem
     @ObservationIgnored private var observation: AudioObservation?
+    /// Core Audio sends bursts of notifications (one per property, per process); they are
+    /// coalesced into one refresh. Without a scheduler (tests) every notification refreshes.
+    @ObservationIgnored private var refreshDebouncer: Debouncer!
 
-    init(system: AudioSystem) {
+    init(system: AudioSystem, scheduler: Scheduler? = nil, refreshDelay: TimeInterval = 0.075) {
         self.system = system
+        refreshDebouncer = Debouncer(delay: refreshDelay, scheduler: scheduler) { [weak self] in self?.refresh() }
         restartObservation()
     }
 
     /// (Re)subscribes to Core Audio change notifications and refreshes, e.g. after coreaudiod restarted.
     func restartObservation() {
         observation = nil
+        refreshDebouncer.cancel()
         observation = system.observeDevices { [weak self] in
-            self?.refresh()
+            self?.refreshDebouncer.trigger()
         }
         refresh()
     }

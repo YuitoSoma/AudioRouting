@@ -7,6 +7,7 @@ final class RoutingManagerTests: XCTestCase {
     private var factory: MockRouteFactory!
     private var permission: MockPermission!
     private var store: MemorySettingsStore!
+    private var scheduler: ManualScheduler!
 
     override func setUp() async throws {
         system = MockAudioSystem()
@@ -19,6 +20,7 @@ final class RoutingManagerTests: XCTestCase {
         factory = MockRouteFactory()
         permission = MockPermission(.authorized)
         store = MemorySettingsStore()
+        scheduler = ManualScheduler()
     }
 
     private func makeManager() -> RoutingManager {
@@ -27,7 +29,8 @@ final class RoutingManagerTests: XCTestCase {
             processMonitor: AudioProcessMonitor(system: system, ownPID: 999, appName: { $0.bundleID }),
             factory: factory,
             permission: permission,
-            store: store
+            store: store,
+            scheduler: scheduler
         )
         manager.reconcile()
         return manager
@@ -66,6 +69,32 @@ final class RoutingManagerTests: XCTestCase {
     }
 
     // MARK: Switching devices
+
+    func testSwitchingDeviceStartsNewRouteBeforeStoppingOld() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        manager.setOutput(app: "com.spotify.client", deviceUID: "hdmi")
+
+        XCTAssertEqual(factory.events, [
+            "start com.spotify.client headphones",
+            "start com.spotify.client hdmi",
+            "stop com.spotify.client headphones",
+        ])
+    }
+
+    func testSwitchingToFailingDeviceStopsOldRoute() {
+        factory.failingDeviceUIDs = ["hdmi"]
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        manager.setOutput(app: "com.spotify.client", deviceUID: "hdmi")
+
+        XCTAssertTrue(factory.running.isEmpty, "the old device is no longer wanted")
+        guard case .failed(deviceUID: "hdmi", _) = manager.status(for: "com.spotify.client") else {
+            return XCTFail("expected failed, got \(manager.status(for: "com.spotify.client"))")
+        }
+    }
 
     func testSwitchingDeviceDestroysOldRouteAndCreatesNew() {
         let manager = makeManager()
@@ -171,14 +200,38 @@ final class RoutingManagerTests: XCTestCase {
         _ = manager
     }
 
-    func testNewHelperProcessRebuildsTap() {
+    func testNewHelperProcessUpdatesTapInPlace() {
         let manager = makeManager()
         manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
 
         system.processes.append(.mock(11, pid: 101, "com.spotify.client"))
         system.notifyProcesses()
 
-        XCTAssertTrue(factory.started[0].isStopped)
+        XCTAssertEqual(factory.started.count, 1, "no new tap/aggregate")
+        XCTAssertFalse(factory.started[0].isStopped)
+        XCTAssertEqual(factory.started[0].updateCount, 1)
+        XCTAssertEqual(factory.running.map(\.processObjectIDs), [[10, 11]])
+        XCTAssertEqual(manager.activeRoutes["com.spotify.client"]?.processObjectIDs, [10, 11])
+
+        system.processes.removeAll { $0.objectID == 11 }
+        system.notifyProcesses()
+        XCTAssertEqual(factory.started.count, 1)
+        XCTAssertEqual(factory.running.map(\.processObjectIDs), [[10]])
+    }
+
+    func testFailedTapUpdateRebuildsNewRouteBeforeStoppingOld() {
+        factory.failUpdates = true
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        system.processes.append(.mock(11, pid: 101, "com.spotify.client"))
+        system.notifyProcesses()
+
+        XCTAssertEqual(factory.events, [
+            "start com.spotify.client headphones",
+            "start com.spotify.client headphones",
+            "stop com.spotify.client headphones",
+        ])
         XCTAssertEqual(factory.running.map(\.processObjectIDs), [[10, 11]])
         _ = manager
     }
@@ -202,8 +255,10 @@ final class RoutingManagerTests: XCTestCase {
 
         manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
         manager.reconcile()
+        system.notifyProcesses()
 
         XCTAssertTrue(factory.started.isEmpty)
+        XCTAssertEqual(factory.startAttempts, 1, "not retried before its back-off delay")
         guard case .failed(deviceUID: "headphones", _) = manager.status(for: "com.spotify.client") else {
             return XCTFail("expected failed, got \(manager.status(for: "com.spotify.client"))")
         }
@@ -315,5 +370,147 @@ final class RoutingManagerTests: XCTestCase {
         manager.audioServiceRestarted()
 
         XCTAssertEqual(factory.running.map(\.deviceUID), ["headphones"])
+    }
+
+    // MARK: Automatic retries (back-off)
+
+    func testFailedStartIsRetriedWithBackoffThenGivesUp() {
+        factory.failingDeviceUIDs = ["headphones"]
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        XCTAssertEqual(factory.startAttempts, 1)
+        XCTAssertEqual(manager.failure(for: "com.spotify.client")?.willRetry, true)
+
+        for (index, delay) in RoutingManager.retryDelays.enumerated() {
+            XCTAssertEqual(scheduler.pendingDelays, [delay])
+            scheduler.advance(by: delay - 0.1)
+            XCTAssertEqual(factory.startAttempts, index + 1, "not before the delay")
+            scheduler.advance(by: 0.1)
+            XCTAssertEqual(factory.startAttempts, index + 2)
+        }
+
+        XCTAssertEqual(scheduler.pendingCount, 0, "gave up")
+        XCTAssertEqual(manager.failure(for: "com.spotify.client")?.willRetry, false)
+        guard case .failed = manager.status(for: "com.spotify.client") else { return XCTFail() }
+
+        scheduler.advance(by: 3600)
+        XCTAssertEqual(factory.startAttempts, 1 + RoutingManager.retryDelays.count)
+
+        factory.failingDeviceUIDs = []
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["headphones"], "choosing again still retries")
+    }
+
+    func testRetrySucceedsOnceTheDeviceWorks() {
+        factory.failingDeviceUIDs = ["headphones"]
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        factory.failingDeviceUIDs = []
+        scheduler.advance(by: RoutingManager.retryDelays[0])
+
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["headphones"])
+        XCTAssertEqual(manager.status(for: "com.spotify.client"), .routed(deviceUID: "headphones"))
+        XCTAssertNil(manager.failure(for: "com.spotify.client"))
+    }
+
+    func testRetryIsCancelledWhenTheUserRevertsToDefault() {
+        factory.failingDeviceUIDs = ["headphones"]
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        manager.revertToDefault(app: "com.spotify.client")
+
+        XCTAssertEqual(scheduler.pendingCount, 0)
+        XCTAssertNil(manager.failure(for: "com.spotify.client"))
+    }
+
+    // MARK: Interruptions and wake
+
+    func testInterruptedRouteThatRanLongIsRestartedAtOnce() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        let first = factory.started[0]
+
+        scheduler.advance(by: RoutingManager.stableRunTime + 1)
+        first.interrupt()
+
+        XCTAssertTrue(first.isStopped)
+        XCTAssertEqual(factory.running.count, 1)
+        XCTAssertFalse(factory.running[0] === first)
+        XCTAssertEqual(manager.status(for: "com.spotify.client"), .routed(deviceUID: "headphones"))
+    }
+
+    func testRouteThatKeepsDyingBacksOff() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        factory.started[0].interrupt()
+
+        XCTAssertTrue(factory.running.isEmpty)
+        XCTAssertEqual(manager.failure(for: "com.spotify.client")?.message, "出力が止まりました")
+        XCTAssertEqual(scheduler.pendingDelays, [RoutingManager.retryDelays[0]])
+
+        scheduler.advance(by: RoutingManager.retryDelays[0])
+        XCTAssertEqual(factory.running.count, 1)
+        factory.running[0].interrupt()
+        XCTAssertEqual(scheduler.pendingDelays, [RoutingManager.retryDelays[1]], "attempts are not reset by a start that dies at once")
+    }
+
+    func testInterruptionFromAnOldRouterIsIgnored() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        let old = factory.started[0]
+        manager.setOutput(app: "com.spotify.client", deviceUID: "hdmi")
+
+        old.interrupt()
+
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["hdmi"])
+        XCTAssertNil(manager.failure(for: "com.spotify.client"))
+    }
+
+    func testWakeRebuildsRoutesAfterADelay() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        let before = factory.started[0]
+
+        manager.systemDidWake()
+        manager.systemDidWake()
+        XCTAssertFalse(before.isStopped, "waits for devices to settle")
+
+        scheduler.advance(by: RoutingManager.wakeRebuildDelay)
+
+        XCTAssertTrue(before.isStopped)
+        XCTAssertEqual(factory.started.count, 2, "rebuilt once, not once per notification")
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["headphones"])
+    }
+
+    // MARK: Overall state
+
+    func testOverallState() {
+        let manager = makeManager()
+        XCTAssertEqual(manager.overallState, .idle)
+
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        XCTAssertEqual(manager.overallState, .routing)
+
+        factory.failingDeviceUIDs = ["hdmi"]
+        manager.setOutput(app: "us.zoom.xos", deviceUID: "hdmi")
+        XCTAssertEqual(manager.overallState, .needsAttention)
+    }
+
+    func testMissingPermissionWithSavedRoutesNeedsAttentionAndIsReported() {
+        permission = MockPermission(.authorized)
+        store.stored = AppRoutingSettings(routes: ["com.spotify.client": "headphones"])
+        let manager = makeManager()
+        var reported: [AudioCapturePermissionStatus] = []
+        manager.onPermissionStatusChange = { reported.append($0) }
+
+        permission.status = .denied
+        manager.refreshPermission()
+
+        XCTAssertEqual(reported, [.denied])
+        XCTAssertEqual(manager.overallState, .needsAttention)
+        XCTAssertEqual(MenuBarIcon.symbol(for: manager.overallState), "exclamationmark.triangle")
     }
 }

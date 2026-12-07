@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import Foundation
 import os
@@ -7,13 +8,18 @@ import os
 final class CoreAudioSystem: AudioSystem {
     private let logger = Logger(subsystem: "local.audiorouting", category: "CoreAudioSystem")
     private let ownerResolver = AppOwnerResolver()
+    private let scheduler: Scheduler
+
+    init(scheduler: Scheduler = MainQueueScheduler.shared) {
+        self.scheduler = scheduler
+    }
 
     func outputDevices() -> [AudioOutputDevice] {
         let ids: [AudioObjectID]
         do {
             ids = try CoreAudioProperty.array(CoreAudioProperty.systemObject, kAudioHardwarePropertyDevices)
         } catch {
-            logger.error("device list: \(error)")
+            logger.error("device list: \(error, privacy: .public)")
             return []
         }
         return ids.compactMap { id in
@@ -39,15 +45,15 @@ final class CoreAudioSystem: AudioSystem {
         do {
             ids = try CoreAudioProperty.array(CoreAudioProperty.systemObject, kAudioHardwarePropertyProcessObjectList)
         } catch {
-            logger.error("process list: \(error)")
+            logger.error("process list: \(error, privacy: .public)")
             return []
         }
         let processes: [AudioProcess] = ids.compactMap { id in
-            guard let pid: pid_t = try? CoreAudioProperty.value(id, kAudioProcessPropertyPID, initial: -1),
+            guard let pid: pid_t = try? CoreAudioProperty.value(id, kAudioProcessPropertyPID, initial: pid_t(-1)),
                   pid > 0
             else { return nil }
             let bundleID = (try? CoreAudioProperty.string(id, kAudioProcessPropertyBundleID)) ?? ""
-            let running: UInt32 = (try? CoreAudioProperty.value(id, kAudioProcessPropertyIsRunningOutput, initial: 0)) ?? 0
+            let running: UInt32 = (try? CoreAudioProperty.value(id, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))) ?? 0
             let owner = ownerResolver.owner(pid: pid, bundleID: bundleID)
             return AudioProcess(objectID: id, pid: pid, bundleID: bundleID, isRunningOutput: running != 0,
                                 appBundleID: owner.bundleID, appPID: owner.pid, isUserApp: owner.isUserApp)
@@ -60,18 +66,36 @@ final class CoreAudioSystem: AudioSystem {
         let observations = [
             kAudioHardwarePropertyDevices,
             kAudioHardwarePropertyDefaultOutputDevice,
-        ].compactMap { CoreAudioProperty.listen(CoreAudioProperty.systemObject, $0, handler: handler) }
+        ].map { selector in
+            RetryingObservation.start(scheduler: scheduler, onGiveUp: handler) {
+                CoreAudioProperty.listen(CoreAudioProperty.systemObject, selector, handler: handler)
+            }
+        }
         return AudioObservation { observations.forEach { $0.invalidate() } }
     }
 
     func observeServiceRestart(_ handler: @escaping @MainActor () -> Void) -> AudioObservation {
-        CoreAudioProperty.listen(CoreAudioProperty.systemObject, kAudioHardwarePropertyServiceRestarted, handler: handler)
-            ?? AudioObservation {}
+        RetryingObservation.start(scheduler: scheduler) {
+            CoreAudioProperty.listen(CoreAudioProperty.systemObject, kAudioHardwarePropertyServiceRestarted, handler: handler)
+        }
     }
 
     func observeProcesses(_ handler: @escaping @MainActor () -> Void) -> AudioObservation {
-        let observer = ProcessListObserver(handler: handler)
-        return AudioObservation { observer.stop() }
+        let observer = ProcessListObserver(scheduler: scheduler, handler: handler)
+        // An app that just launched may have been looked up before NSRunningApplication knew it
+        // (and so not been listed as a user app); look its processes up again.
+        let launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.ownerResolver.removeAll()
+                handler()
+            }
+        }
+        return AudioObservation {
+            NSWorkspace.shared.notificationCenter.removeObserver(launchObserver)
+            MainActor.assumeIsolated { observer.stop() }
+        }
     }
 
     private func hasOutputStreams(_ device: AudioObjectID) -> Bool {
@@ -98,13 +122,13 @@ private final class ProcessListObserver {
     private var listObservation: AudioObservation?
     private var perProcess: [AudioObjectID: [AudioObservation]] = [:]
 
-    init(handler: @escaping @MainActor () -> Void) {
+    init(scheduler: Scheduler, handler: @escaping @MainActor () -> Void) {
         self.handler = handler
-        listObservation = CoreAudioProperty.listen(
-            CoreAudioProperty.systemObject, kAudioHardwarePropertyProcessObjectList
-        ) { [weak self] in
-            self?.syncProcessListeners()
-            self?.handler()
+        listObservation = RetryingObservation.start(scheduler: scheduler, onGiveUp: handler) { [weak self] in
+            CoreAudioProperty.listen(CoreAudioProperty.systemObject, kAudioHardwarePropertyProcessObjectList) {
+                self?.syncProcessListeners()
+                self?.handler()
+            }
         }
         syncProcessListeners()
     }
@@ -126,11 +150,80 @@ private final class ProcessListObserver {
             perProcess[id] = nil
         }
         for id in current where perProcess[id] == nil {
+            // A failure is logged by `listen`; the process may already be gone, so it is not retried.
             perProcess[id] = Self.perProcessSelectors.compactMap { selector in
                 CoreAudioProperty.listen(id, selector) { [weak self] in
                     self?.handler()
                 }
             }
         }
+    }
+}
+
+/// A Core Audio listener that is registered again later if Core Audio refuses it at first
+/// (e.g. while coreaudiod is restarting). Gives up after the last delay; `onGiveUp` can then
+/// fall back to polling once so the caller's state is at least refreshed.
+@MainActor
+final class RetryingObservation {
+    static let defaultDelays: [TimeInterval] = [0.5, 1, 2, 5, 10, 30]
+
+    private let register: @MainActor () -> AudioObservation?
+    private let scheduler: Scheduler
+    private let delays: [TimeInterval]
+    private let onGiveUp: (@MainActor () -> Void)?
+    private var current: AudioObservation?
+    private var retry: ScheduledTask?
+    private var attempts = 0
+    private let logger = Logger(subsystem: "local.audiorouting", category: "RetryingObservation")
+
+    private(set) var isRegistered = false
+
+    private init(scheduler: Scheduler, delays: [TimeInterval], onGiveUp: (@MainActor () -> Void)?,
+                 register: @escaping @MainActor () -> AudioObservation?) {
+        self.scheduler = scheduler
+        self.delays = delays
+        self.onGiveUp = onGiveUp
+        self.register = register
+    }
+
+    /// Registers now and returns an observation that also cancels pending retries.
+    static func start(
+        scheduler: Scheduler,
+        delays: [TimeInterval] = defaultDelays,
+        onGiveUp: (@MainActor () -> Void)? = nil,
+        register: @escaping @MainActor () -> AudioObservation?
+    ) -> AudioObservation {
+        let retrying = RetryingObservation(scheduler: scheduler, delays: delays, onGiveUp: onGiveUp, register: register)
+        retrying.attempt()
+        return AudioObservation {
+            MainActor.assumeIsolated { retrying.invalidate() }
+        }
+    }
+
+    private func attempt() {
+        retry = nil
+        if let observation = register() {
+            current = observation
+            isRegistered = true
+            if attempts > 0 { logger.notice("listener registered after \(self.attempts, privacy: .public) retries") }
+            return
+        }
+        guard attempts < delays.count else {
+            logger.error("listener registration failed; giving up after \(self.attempts, privacy: .public) retries")
+            onGiveUp?()
+            return
+        }
+        let delay = delays[attempts]
+        attempts += 1
+        logger.error("listener registration failed; retrying in \(delay, privacy: .public) s")
+        retry = scheduler.schedule(after: delay) { [weak self] in self?.attempt() }
+    }
+
+    func invalidate() {
+        retry?.cancel()
+        retry = nil
+        current?.invalidate()
+        current = nil
+        isRegistered = false
     }
 }

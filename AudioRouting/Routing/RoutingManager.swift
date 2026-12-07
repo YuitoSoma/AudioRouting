@@ -7,12 +7,18 @@ import os
 @MainActor
 protocol ActiveAudioRoute: AnyObject {
     func stop()
+    /// Changes the tapped processes in place (same tap, same aggregate, no gap).
+    func updateProcesses(_ processObjectIDs: [AudioObjectID]) throws
 }
 
 /// Starts a route for a set of process objects to one device. The real one is ProcessRouter.
 @MainActor
 protocol AudioRouteFactory {
-    func startRoute(bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice) throws -> ActiveAudioRoute
+    /// `onInterrupted` is called if the route's IO stops on its own after it started.
+    func startRoute(
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice,
+        onInterrupted: @escaping @MainActor () -> Void
+    ) throws -> ActiveAudioRoute
 }
 
 /// What the menu shows for one app.
@@ -25,23 +31,60 @@ enum AppRouteStatus: Equatable, Sendable {
     case needsPermission(deviceUID: String)
 }
 
+/// A route that could not be started (or kept running).
+struct RouteFailure: Equatable, Sendable {
+    let route: DesiredRoute
+    let message: String
+    /// When the next automatic retry runs (scheduler time); nil once retries are used up.
+    let nextRetry: TimeInterval?
+
+    var willRetry: Bool { nextRetry != nil }
+}
+
+/// The overall state, for the menu bar icon.
+enum RoutingOverallState: Equatable, Sendable {
+    case idle
+    case routing
+    /// A route failed, or saved routes cannot run for lack of permission.
+    case needsAttention
+}
+
 /// Holds the app -> device settings and keeps the running ProcessRouters in line with them.
 @MainActor
 @Observable
 final class RoutingManager {
+    /// Back-off between automatic retries of a route that failed; then it waits for the user.
+    static let retryDelays: [TimeInterval] = [2, 5, 15, 30]
+    /// A route interrupted sooner than this after starting counts as a failed attempt (back-off);
+    /// one that ran longer is restarted at once.
+    static let stableRunTime: TimeInterval = 10
+    /// After wake, wait for devices to come back before rebuilding the routes.
+    static let wakeRebuildDelay: TimeInterval = 1.5
+
     private(set) var settings: AppRoutingSettings
     private(set) var permissionStatus: AudioCapturePermissionStatus
     /// Routes currently running, keyed by bundle ID.
     private(set) var activeRoutes: [String: DesiredRoute] = [:]
-    /// Routes that failed to start; not retried until the desired route changes.
-    private(set) var failedRoutes: [String: (route: DesiredRoute, message: String)] = [:]
+    /// Routes that failed to start, keyed by bundle ID.
+    private(set) var failedRoutes: [String: RouteFailure] = [:]
+
+    /// Called when `permissionStatus` changes (to start/stop polling for it).
+    @ObservationIgnored var onPermissionStatusChange: (@MainActor (AudioCapturePermissionStatus) -> Void)?
 
     @ObservationIgnored let deviceMonitor: AudioDeviceMonitor
     @ObservationIgnored let processMonitor: AudioProcessMonitor
     @ObservationIgnored private let factory: AudioRouteFactory
     @ObservationIgnored private let permission: AudioCapturePermission
     @ObservationIgnored private let store: SettingsStore
+    @ObservationIgnored private let scheduler: Scheduler
     @ObservationIgnored private var routers: [String: ActiveAudioRoute] = [:]
+    /// Identifies the router instance an interruption callback belongs to.
+    @ObservationIgnored private var routerTokens: [String: UUID] = [:]
+    @ObservationIgnored private var routeStartTimes: [String: TimeInterval] = [:]
+    /// Failed attempts in a row per app (start failures and quick interruptions).
+    @ObservationIgnored private var attempts: [String: Int] = [:]
+    @ObservationIgnored private var retryTasks: [String: ScheduledTask] = [:]
+    @ObservationIgnored private var wakeTask: ScheduledTask?
     @ObservationIgnored private let logger = Logger(subsystem: "local.audiorouting", category: "RoutingManager")
 
     init(
@@ -49,13 +92,15 @@ final class RoutingManager {
         processMonitor: AudioProcessMonitor,
         factory: AudioRouteFactory,
         permission: AudioCapturePermission,
-        store: SettingsStore
+        store: SettingsStore,
+        scheduler: Scheduler = MainQueueScheduler.shared
     ) {
         self.deviceMonitor = deviceMonitor
         self.processMonitor = processMonitor
         self.factory = factory
         self.permission = permission
         self.store = store
+        self.scheduler = scheduler
         settings = store.load()
         permissionStatus = permission.status
 
@@ -77,8 +122,8 @@ final class RoutingManager {
         }
         settings.routes[bundleID] = deviceUID
         store.save(settings)
-        // Choosing an output again is how the user retries a route that failed to start.
-        failedRoutes[bundleID] = nil
+        // Choosing an output again is how the user retries a route that gave up.
+        clearFailure(bundleID)
         if permission.status == .unknown {
             requestPermission()
         }
@@ -89,6 +134,7 @@ final class RoutingManager {
     func revertToDefault(app bundleID: String) {
         settings.routes[bundleID] = nil
         store.save(settings)
+        clearFailure(bundleID)
         reconcile()
     }
 
@@ -114,9 +160,9 @@ final class RoutingManager {
         reconcile()
     }
 
-    /// Computes the routes that should exist and creates/destroys only the difference.
+    /// Computes the routes that should exist and creates/updates/destroys only the difference.
     func reconcile() {
-        permissionStatus = permission.status
+        updatePermissionStatus()
         let desired: [String: DesiredRoute]
         if permissionStatus == .authorized {
             desired = RoutingPlanner.desiredRoutes(
@@ -129,13 +175,22 @@ final class RoutingManager {
             desired = [:]
         }
 
-        failedRoutes = failedRoutes.filter { desired[$0.key] == $0.value.route }
+        // A failure is about an app and a device; it is forgotten when either is no longer wanted.
+        for (bundleID, failure) in failedRoutes where desired[bundleID]?.deviceUID != failure.route.deviceUID {
+            clearFailure(bundleID)
+        }
+        for bundleID in Array(attempts.keys) where desired[bundleID] == nil {
+            attempts[bundleID] = nil
+        }
         let plan = RoutingPlanner.plan(desired: desired, active: activeRoutes)
 
         for route in plan.destroy {
             stopRouter(bundleID: route.bundleID)
         }
-        for route in plan.create where failedRoutes[route.bundleID] == nil {
+        for route in plan.update {
+            updateRouter(route)
+        }
+        for route in plan.create where !isWaitingForRetry(route.bundleID) {
             startRouter(route)
         }
     }
@@ -145,10 +200,26 @@ final class RoutingManager {
     func audioServiceRestarted() {
         logger.notice("audio service restarted; rebuilding routes")
         stopAll()
-        failedRoutes = [:]
+        clearAllFailures()
         deviceMonitor.restartObservation()
         processMonitor.restartObservation()
         reconcile()
+    }
+
+    /// After sleep the HAL may have stopped the aggregate devices' IO without telling anyone, so
+    /// every route is rebuilt once devices have settled.
+    func systemDidWake() {
+        wakeTask?.cancel()
+        wakeTask = scheduler.schedule(after: Self.wakeRebuildDelay) { [weak self] in
+            guard let self else { return }
+            self.wakeTask = nil
+            self.logger.notice("woke from sleep; rebuilding \(self.routers.count, privacy: .public) routes")
+            self.deviceMonitor.refresh()
+            self.processMonitor.refresh()
+            self.stopAll()
+            self.clearAllFailures()
+            self.reconcile()
+        }
     }
 
     /// Tears down every route (on quit). Settings are kept.
@@ -176,21 +247,128 @@ final class RoutingManager {
         return .routed(deviceUID: deviceUID)
     }
 
+    func failure(for bundleID: String) -> RouteFailure? {
+        failedRoutes[bundleID]
+    }
+
+    var overallState: RoutingOverallState {
+        if !failedRoutes.isEmpty { return .needsAttention }
+        if permissionStatus != .authorized, !settings.routes.isEmpty { return .needsAttention }
+        return activeRoutes.isEmpty ? .idle : .routing
+    }
+
+    // MARK: Routers
+
+    private func updatePermissionStatus() {
+        let status = permission.status
+        guard status != permissionStatus else { return }
+        permissionStatus = status
+        onPermissionStatusChange?(status)
+    }
+
+    /// Starts the route. If the app already has a route (to another device) it is stopped only
+    /// after the new one runs, so no audio leaks to the default output in between.
     private func startRouter(_ route: DesiredRoute) {
+        let bundleID = route.bundleID
         guard let device = deviceMonitor.device(uid: route.deviceUID) else { return }
+        let token = UUID()
         do {
-            routers[route.bundleID] = try factory.startRoute(
-                bundleID: route.bundleID, processObjectIDs: route.processObjectIDs, device: device
+            let router = try factory.startRoute(
+                bundleID: bundleID, processObjectIDs: route.processObjectIDs, device: device,
+                onInterrupted: { [weak self] in self?.routeInterrupted(bundleID: bundleID, token: token) }
             )
+            routers.removeValue(forKey: bundleID)?.stop()
+            routers[bundleID] = router
+            routerTokens[bundleID] = token
+            routeStartTimes[bundleID] = scheduler.now
+            activeRoutes[bundleID] = route
+            failedRoutes[bundleID] = nil
+        } catch {
+            logger.error("start route \(bundleID, privacy: .public) -> \(route.deviceUID, privacy: .public): \(error, privacy: .public)")
+            // The old route (if any) went to a device that is no longer wanted.
+            stopRouter(bundleID: bundleID)
+            recordFailure(route, message: Self.userMessage(error))
+        }
+    }
+
+    private func updateRouter(_ route: DesiredRoute) {
+        guard let router = routers[route.bundleID] else {
+            startRouter(route)
+            return
+        }
+        do {
+            try router.updateProcesses(route.processObjectIDs)
             activeRoutes[route.bundleID] = route
         } catch {
-            logger.error("start route \(route.bundleID) -> \(route.deviceUID): \(error)")
-            failedRoutes[route.bundleID] = (route, String(describing: error))
+            logger.error("update route \(route.bundleID, privacy: .public): \(error, privacy: .public); rebuilding")
+            startRouter(route)
         }
     }
 
     private func stopRouter(bundleID: String) {
         routers.removeValue(forKey: bundleID)?.stop()
+        routerTokens[bundleID] = nil
+        routeStartTimes[bundleID] = nil
         activeRoutes[bundleID] = nil
+    }
+
+    private func routeInterrupted(bundleID: String, token: UUID) {
+        guard routerTokens[bundleID] == token, let route = activeRoutes[bundleID] else { return }
+        let ranFor = scheduler.now - (routeStartTimes[bundleID] ?? scheduler.now)
+        logger.error("route \(bundleID, privacy: .public) interrupted after \(ranFor, privacy: .public) s")
+        stopRouter(bundleID: bundleID)
+        if ranFor >= Self.stableRunTime {
+            attempts[bundleID] = nil
+            reconcile()
+        } else {
+            recordFailure(route, message: "出力が止まりました")
+        }
+    }
+
+    // MARK: Failures and retries
+
+    private func isWaitingForRetry(_ bundleID: String) -> Bool {
+        failedRoutes[bundleID] != nil
+    }
+
+    private func recordFailure(_ route: DesiredRoute, message: String) {
+        let bundleID = route.bundleID
+        let attempt = (attempts[bundleID] ?? 0) + 1
+        attempts[bundleID] = attempt
+        retryTasks.removeValue(forKey: bundleID)?.cancel()
+        var nextRetry: TimeInterval?
+        if attempt <= Self.retryDelays.count {
+            let delay = Self.retryDelays[attempt - 1]
+            nextRetry = scheduler.now + delay
+            retryTasks[bundleID] = scheduler.schedule(after: delay) { [weak self] in
+                self?.retry(bundleID)
+            }
+            logger.notice("route \(bundleID, privacy: .public): retry \(attempt, privacy: .public) in \(delay, privacy: .public) s")
+        } else {
+            logger.error("route \(bundleID, privacy: .public): giving up after \(attempt, privacy: .public) attempts")
+        }
+        failedRoutes[bundleID] = RouteFailure(route: route, message: message, nextRetry: nextRetry)
+    }
+
+    private func retry(_ bundleID: String) {
+        retryTasks[bundleID] = nil
+        guard failedRoutes.removeValue(forKey: bundleID) != nil else { return }
+        reconcile()
+    }
+
+    private func clearFailure(_ bundleID: String) {
+        retryTasks.removeValue(forKey: bundleID)?.cancel()
+        failedRoutes[bundleID] = nil
+        attempts[bundleID] = nil
+    }
+
+    private func clearAllFailures() {
+        for bundleID in Set(failedRoutes.keys).union(attempts.keys) {
+            clearFailure(bundleID)
+        }
+    }
+
+    private static func userMessage(_ error: Error) -> String {
+        (error as? CoreAudioError)?.userMessage ?? String(describing: error)
     }
 }

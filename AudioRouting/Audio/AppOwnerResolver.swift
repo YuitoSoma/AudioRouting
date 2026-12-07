@@ -25,22 +25,33 @@ final class AppOwnerResolver {
         var isUserApp = false
     }
 
+    /// What NSRunningApplication knows about a pid; nil when it does not know the process (yet).
+    struct AppInfo: Sendable {
+        let policy: NSApplication.ActivationPolicy
+        let bundlePath: String?
+    }
+
     private typealias ResponsibleFunc = @convention(c) (pid_t) -> pid_t
     private let responsiblePID: ResponsibleFunc?
+    private let appInfo: @MainActor (pid_t) -> AppInfo?
     private var cache: [pid_t: Owner] = [:]
 
-    init() {
+    init(appInfo: @escaping @MainActor (pid_t) -> AppInfo? = AppOwnerResolver.runningAppInfo) {
+        self.appInfo = appInfo
         responsiblePID = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid")
             .map { unsafeBitCast($0, to: ResponsibleFunc.self) }
     }
+
+    var cachedPIDs: Set<pid_t> { Set(cache.keys) }
 
     func owner(pid: pid_t, bundleID: String) -> Owner {
         guard !bundleID.isEmpty else { return Owner(bundleID: bundleID, pid: pid) }
         if let cached = cache[pid] { return cached }
         var owner = resolve(pid: pid, bundleID: bundleID)
-        if let app = NSRunningApplication(processIdentifier: owner.pid) {
-            owner.isUserApp = Self.isUserApp(policy: app.activationPolicy, bundlePath: app.bundleURL?.path)
-        }
+        // Right after launch NSRunningApplication may not know the app yet. Such an answer is not
+        // cached, so the app is looked up again on the next refresh instead of staying hidden.
+        guard let info = appInfo(owner.pid) else { return owner }
+        owner.isUserApp = Self.isUserApp(policy: info.policy, bundlePath: info.bundlePath)
         cache[pid] = owner
         return owner
     }
@@ -48,6 +59,16 @@ final class AppOwnerResolver {
     /// Drops cached owners of processes that are gone (pids get reused).
     func retain(pids: Set<pid_t>) {
         cache = cache.filter { pids.contains($0.key) }
+    }
+
+    /// Forgets everything, e.g. when an app launched (its helpers may now resolve differently).
+    func removeAll() {
+        cache.removeAll()
+    }
+
+    static func runningAppInfo(pid: pid_t) -> AppInfo? {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        return AppInfo(policy: app.activationPolicy, bundlePath: app.bundleURL?.path)
     }
 
     private func resolve(pid: pid_t, bundleID: String) -> Owner {

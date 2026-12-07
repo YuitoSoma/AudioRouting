@@ -6,47 +6,112 @@ struct AudioRoutingApp: App {
     @State private var model = AppModel()
 
     var body: some Scene {
-        MenuBarExtra("AudioRouting", systemImage: "speaker.wave.2") {
-            MenuContentView(router: model.routingManager, loginItem: model.loginItem)
+        MenuBarExtra {
+            if let routingManager = model.routingManager {
+                MenuContentView(router: routingManager, loginItem: model.loginItem)
+            } else {
+                Text(model.inactiveReason)
+                Button("AudioRouting を終了") { NSApplication.shared.terminate(nil) }
+            }
+        } label: {
+            Image(systemName: MenuBarIcon.symbol(for: model.routingManager?.overallState ?? .idle))
         }
         .menuBarExtraStyle(.menu)
+    }
+}
+
+enum MenuBarIcon {
+    static func symbol(for state: RoutingOverallState) -> String {
+        switch state {
+        case .idle: "speaker.wave.2"
+        case .routing: "speaker.wave.2.fill"
+        case .needsAttention: "exclamationmark.triangle"
+        }
     }
 }
 
 /// Owns the long-lived monitors and the routing manager for the app's lifetime.
 @MainActor
 final class AppModel {
-    let routingManager: RoutingManager
+    /// Nil while running the self-test or hosting unit tests: then no routes are created from
+    /// the saved settings and nothing is monitored.
+    let routingManager: RoutingManager?
     let loginItem = LoginItemController(service: MainAppLoginItemService())
+    private(set) var inactiveReason = ""
     private var restartObservation: AudioObservation?
     private var permissionTimer: Timer?
-    private var terminateObserver: NSObjectProtocol?
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
 
-    init(system: AudioSystem = CoreAudioSystem()) {
-        routingManager = RoutingManager(
-            deviceMonitor: AudioDeviceMonitor(system: system),
-            processMonitor: AudioProcessMonitor(system: system),
-            factory: ProcessRouterFactory(),
-            permission: TCCAudioCapturePermission(),
-            store: UserDefaultsSettingsStore()
-        )
+    /// How often the permission is re-read while it is missing (macOS sends no notification).
+    static let permissionPollInterval: TimeInterval = 3
+
+    static var isHostingUnitTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    init() {
         if let reportPath = SelfTest.requestedReportPath {
+            routingManager = nil
+            inactiveReason = "セルフテスト実行中…"
             SelfTest.runAndQuit(reportPath: reportPath)
             return
         }
+        if Self.isHostingUnitTests {
+            routingManager = nil
+            inactiveReason = "テスト実行中"
+            return
+        }
+
+        let scheduler = MainQueueScheduler.shared
+        let system = CoreAudioSystem(scheduler: scheduler)
+        let routingManager = RoutingManager(
+            deviceMonitor: AudioDeviceMonitor(system: system, scheduler: scheduler),
+            processMonitor: AudioProcessMonitor(system: system, scheduler: scheduler),
+            factory: ProcessRouterFactory(),
+            permission: TCCAudioCapturePermission(),
+            store: UserDefaultsSettingsStore(),
+            scheduler: scheduler
+        )
+        self.routingManager = routingManager
+        routingManager.onPermissionStatusChange = { [weak self] status in
+            self?.updatePermissionPolling(status)
+        }
         routingManager.reconcile()
+        updatePermissionPolling(routingManager.permissionStatus)
 
         restartObservation = system.observeServiceRestart { [routingManager] in
             routingManager.audioServiceRestarted()
         }
-        // There is no notification for the permission being granted or revoked in System Settings.
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [routingManager] _ in
-            MainActor.assumeIsolated { routingManager.refreshPermission() }
+        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager] in
+            routingManager.stopAll()
         }
-        terminateObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { [routingManager] _ in
-            MainActor.assumeIsolated { routingManager.stopAll() }
+        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { [routingManager] in
+            routingManager.systemDidWake()
+        }
+        // The menu is about to open: show fresh login item and permission state.
+        observe(NotificationCenter.default, NSMenu.didBeginTrackingNotification) { [weak self, routingManager] in
+            self?.loginItem.refresh()
+            routingManager.refreshPermission()
+        }
+    }
+
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name, _ handler: @escaping @MainActor () -> Void) {
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { handler() }
+        }
+        observers.append((center, token))
+    }
+
+    /// Polls only while the permission is missing; once granted, a revocation is picked up when
+    /// the menu opens or routes are reconciled.
+    private func updatePermissionPolling(_ status: AudioCapturePermissionStatus) {
+        if status == .authorized {
+            permissionTimer?.invalidate()
+            permissionTimer = nil
+        } else if permissionTimer == nil {
+            permissionTimer = Timer.scheduledTimer(withTimeInterval: Self.permissionPollInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.routingManager?.refreshPermission() }
+            }
         }
     }
 }

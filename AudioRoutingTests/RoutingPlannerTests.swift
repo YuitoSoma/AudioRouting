@@ -59,15 +59,21 @@ final class RoutingPlannerTests: XCTestCase {
         XCTAssertEqual(plan, RoutingPlan(create: [new], destroy: [stale]))
     }
 
-    func testPlanRebuildsRouteWhenDeviceOrProcessesChange() {
+    func testPlanReplacesRouteWhenDeviceChanges() {
         let old = DesiredRoute(bundleID: "a", deviceUID: "d1", processObjectIDs: [1])
         let otherDevice = DesiredRoute(bundleID: "a", deviceUID: "d2", processObjectIDs: [1])
+
+        // The new route replaces the old one (make before break), so it is not in `destroy`.
+        XCTAssertEqual(RoutingPlanner.plan(desired: ["a": otherDevice], active: ["a": old]),
+                       RoutingPlan(create: [otherDevice]))
+    }
+
+    func testPlanUpdatesTapWhenOnlyProcessesChange() {
+        let old = DesiredRoute(bundleID: "a", deviceUID: "d1", processObjectIDs: [1])
         let moreProcesses = DesiredRoute(bundleID: "a", deviceUID: "d1", processObjectIDs: [1, 2])
 
-        XCTAssertEqual(RoutingPlanner.plan(desired: ["a": otherDevice], active: ["a": old]),
-                       RoutingPlan(create: [otherDevice], destroy: [old]))
         XCTAssertEqual(RoutingPlanner.plan(desired: ["a": moreProcesses], active: ["a": old]),
-                       RoutingPlan(create: [moreProcesses], destroy: [old]))
+                       RoutingPlan(update: [moreProcesses]))
     }
 
     func testPlanIsEmptyWhenInSync() {
