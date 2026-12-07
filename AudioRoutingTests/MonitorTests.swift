@@ -197,6 +197,22 @@ final class AudioProcessMonitorTests: XCTestCase {
     }
 }
 
+final class DeviceDisplayNameTests: XCTestCase {
+    func testSameNamedDevicesAreToldApartByUID() {
+        let devices: [AudioOutputDevice] = [
+            .mock(1, "BuiltInSpeakerDevice", "MacBook Speakers"),
+            .mock(2, "AA-BB-CC-DD-EE-01:output", "Headphones"),
+            .mock(3, "AA-BB-CC-DD-EE-02:output", "Headphones"),
+        ]
+        XCTAssertEqual(AudioOutputDevice.displayNames(devices), [
+            "BuiltInSpeakerDevice": "MacBook Speakers",
+            "AA-BB-CC-DD-EE-01:output": "Headphones（…DD-EE-01）",
+            "AA-BB-CC-DD-EE-02:output": "Headphones（…DD-EE-02）",
+        ])
+        XCTAssertEqual(AudioOutputDevice.shortUID("short"), "short")
+    }
+}
+
 final class AppOwnerResolverTests: XCTestCase {
     func testOutermostAppBundlePath() {
         XCTAssertEqual(

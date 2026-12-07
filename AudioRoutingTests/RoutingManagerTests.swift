@@ -513,4 +513,42 @@ final class RoutingManagerTests: XCTestCase {
         XCTAssertEqual(manager.overallState, .needsAttention)
         XCTAssertEqual(MenuBarIcon.symbol(for: manager.overallState), "exclamationmark.triangle")
     }
+
+    // MARK: Device names
+
+    func testDisconnectedDeviceIsShownBySavedName() {
+        system.devices = [.mock(1, "speakers", "MacBook Speakers"), .mock(2, "headphones", "AirPods Pro")]
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        XCTAssertEqual(store.stored.deviceNames, ["headphones": "AirPods Pro"])
+
+        system.devices.removeAll { $0.uid == "headphones" }
+        system.notifyDevices()
+
+        XCTAssertEqual(manager.deviceName(uid: "headphones"), "AirPods Pro")
+        XCTAssertEqual(manager.deviceName(uid: "unknown"), "unknown")
+    }
+
+    func testNamesAreFilledInForOldSettingsAndDroppedWithTheRoute() {
+        system.devices = [.mock(1, "speakers"), .mock(2, "headphones", "AirPods Pro")]
+        store.stored = AppRoutingSettings(routes: ["com.spotify.client": "headphones"])
+        let manager = makeManager()
+        XCTAssertEqual(store.stored.deviceNames, ["headphones": "AirPods Pro"])
+
+        manager.revertToDefault(app: "com.spotify.client")
+        XCTAssertEqual(store.stored.deviceNames, [:])
+    }
+
+    func testSavedRouteListIsSortedByAppNameAndIncludesAppsNotRunning() {
+        let settings = AppRoutingSettings(routes: ["z.app": "hdmi", "a.app": "gone"], deviceNames: ["gone": "Old DAC"])
+        let entries = SavedRouteList.entries(
+            settings: settings,
+            appName: { ["z.app": "Alpha", "a.app": "Beta"][$0] ?? $0 },
+            deviceName: { settings.deviceNames[$0] ?? $0 }
+        )
+        XCTAssertEqual(entries, [
+            .init(bundleID: "z.app", appName: "Alpha", deviceName: "hdmi"),
+            .init(bundleID: "a.app", appName: "Beta", deviceName: "Old DAC"),
+        ])
+    }
 }

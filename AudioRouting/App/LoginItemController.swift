@@ -60,7 +60,7 @@ final class LoginItemController {
             if enabled { try service.register() } else { try service.unregister() }
             lastError = nil
         } catch {
-            logger.error("login item \(enabled ? "register" : "unregister"): \(error)")
+            logger.error("login item \(enabled ? "register" : "unregister", privacy: .public): \(error, privacy: .public)")
             lastError = error.localizedDescription
         }
         refresh()

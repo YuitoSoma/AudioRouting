@@ -1,0 +1,24 @@
+name: Unit tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Show Xcode version
+        run: xcodebuild -version
+      # CI has no "AudioRouting Local Signing" certificate, no audio devices and no
+      # "System Audio Recording" permission: sign ad hoc and skip the Core Audio integration tests.
+      - name: Unit tests
+        run: >
+          scripts/test.sh
+          -skip-testing:AudioRoutingTests/IntegrationTests
+          CODE_SIGN_IDENTITY=-
+          CODE_SIGN_STYLE=Manual

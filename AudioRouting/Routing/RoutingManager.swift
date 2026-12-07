@@ -106,6 +106,7 @@ final class RoutingManager {
 
         deviceMonitor.onChange = { [weak self] in self?.devicesChanged() }
         processMonitor.onChange = { [weak self] in self?.reconcile() }
+        rememberDeviceNames()
     }
 
     // MARK: Settings
@@ -121,6 +122,10 @@ final class RoutingManager {
             return
         }
         settings.routes[bundleID] = deviceUID
+        if let name = deviceMonitor.device(uid: deviceUID)?.name {
+            settings.deviceNames[deviceUID] = name
+        }
+        settings.pruneDeviceNames()
         store.save(settings)
         // Choosing an output again is how the user retries a route that gave up.
         clearFailure(bundleID)
@@ -133,6 +138,7 @@ final class RoutingManager {
     /// Removes the app's routing so it plays through the system default output again.
     func revertToDefault(app bundleID: String) {
         settings.routes[bundleID] = nil
+        settings.pruneDeviceNames()
         store.save(settings)
         clearFailure(bundleID)
         reconcile()
@@ -157,7 +163,27 @@ final class RoutingManager {
     /// went away fall back to the default output (their tap is destroyed); their setting is kept,
     /// so they are routed again when the device comes back.
     func devicesChanged() {
+        rememberDeviceNames()
         reconcile()
+    }
+
+    /// Saves the names of connected devices that routes use (also fills in names for settings
+    /// saved before names were kept).
+    private func rememberDeviceNames() {
+        var updated = settings
+        for uid in Set(settings.routes.values) {
+            if let name = deviceMonitor.device(uid: uid)?.name, updated.deviceNames[uid] != name {
+                updated.deviceNames[uid] = name
+            }
+        }
+        guard updated != settings else { return }
+        settings = updated
+        store.save(settings)
+    }
+
+    /// The device's name: connected name first, then the saved one, then the UID.
+    func deviceName(uid: String) -> String {
+        deviceMonitor.device(uid: uid)?.name ?? settings.deviceNames[uid] ?? uid
     }
 
     /// Computes the routes that should exist and creates/updates/destroys only the difference.
