@@ -20,6 +20,21 @@
 - 「ログイン時に起動」はメニューで切り替えます（初期値はオフ）。
 - 設定は UserDefaults の `AppRoutingSettings` に保存されます（バンドルID → デバイスUID）。
 
+## リモート操作（MacRemoteViewer などから）
+
+ネットワークの待ち受けは作らず、ファイルで受け渡しします。SSH でログインできる相手（自分の PC の MacRemoteViewer など）が使えます。
+
+```
+~/Library/Application Support/AudioRouting/Remote/status.json      アプリが書く（変化したときだけ）
+~/Library/Application Support/AudioRouting/Remote/requests/*.json   ほかのプログラムが置く（1秒ごとに読んで削除）
+```
+
+- `status.json`: `devices`（`uid`・`name`）、`apps`（`bundleID`・`name`・`running`・`playing`・`deviceUID`・`state`・`message`）、
+  `defaultOutputUID`、`permission`、`pid`。`apps` は音声クライアントを持つ起動中のアプリと、出力先を保存済みのアプリです。終了時に削除します。
+- 依頼: `{"bundleID":"com.spotify.client","deviceUID":"<uid>"}`。`deviceUID` が `null` か空なら「既定の出力」に戻します。
+  ファイル名の順に適用します。書きかけを読まないよう、`.` で始まる名前で書いてから `*.json` に名前を変えてください。
+- フォルダーは所有者だけが読み書きできます（0700）。
+
 ## ビルドとインストール
 
 必要なもの: Xcode、XcodeGen（`tools/xcodegen/` に置く。`.gitignore` 済み）、署名用の証明書（下記）

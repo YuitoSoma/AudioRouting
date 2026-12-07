@@ -18,6 +18,8 @@ struct AudioRoutingApp: App {
 final class AppModel {
     let routingManager: RoutingManager
     let loginItem = LoginItemController(service: MainAppLoginItemService())
+    /// Lets MacRemoteViewer (over SSH) read and change the routes; see RemoteControl.
+    private var remoteControl: RemoteControl?
     private var restartObservation: AudioObservation?
     private var permissionTimer: Timer?
     private var terminateObserver: NSObjectProtocol?
@@ -36,6 +38,10 @@ final class AppModel {
         }
         routingManager.reconcile()
 
+        let remote = RemoteControl(router: routingManager)
+        remote.start()
+        remoteControl = remote
+
         restartObservation = system.observeServiceRestart { [routingManager] in
             routingManager.audioServiceRestarted()
         }
@@ -45,8 +51,11 @@ final class AppModel {
         }
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { [routingManager] _ in
-            MainActor.assumeIsolated { routingManager.stopAll() }
+        ) { [routingManager, remote] _ in
+            MainActor.assumeIsolated {
+                remote.stop()
+                routingManager.stopAll()
+            }
         }
     }
 }
