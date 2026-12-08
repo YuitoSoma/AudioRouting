@@ -22,6 +22,17 @@ struct RemoteStatus: Codable, Equatable, Sendable {
         let message: String?
     }
 
+    /// The Mac-wide software volume (see SoftwareVolume). Absent in status files of versions
+    /// before 0.4.0, so a reader can tell whether it can ask for it.
+    struct Volume: Codable, Equatable, Sendable {
+        /// 0...100
+        let volume: Int
+        let muted: Bool
+        /// off (100 and not muted, no tap) / on / needsPermission / noDevice / failed
+        let state: String
+        let message: String?
+    }
+
     static let currentVersion = 1
 
     var version = RemoteStatus.currentVersion
@@ -31,13 +42,17 @@ struct RemoteStatus: Codable, Equatable, Sendable {
     var defaultOutputUID: String?
     var devices: [Device]
     var apps: [App]
+    var softwareVolume: Volume?
 }
 
 /// One change asked for by another program: a JSON file `<anything>.json` in `requests/`.
-/// `deviceUID` absent or null sends the app back to the default output.
+/// An app's output: `bundleID` and `deviceUID` (absent or null sends the app back to the default output).
+/// The software volume: `volume` (0...100) and/or `muted`. One request can carry both.
 struct RemoteRequest: Codable, Equatable, Sendable {
-    var bundleID: String
+    var bundleID: String?
     var deviceUID: String?
+    var volume: Int?
+    var muted: Bool?
 }
 
 /// File-based remote control, so the routes can be changed from another computer over SSH
@@ -122,17 +137,31 @@ final class RemoteControl {
                 logger.error("ignored malformed request \(name, privacy: .public)")
                 continue
             }
-            logger.notice("remote request \(request.bundleID, privacy: .public) -> \(request.deviceUID ?? "default", privacy: .public)")
-            router.setOutput(app: request.bundleID, deviceUID: request.deviceUID)
+            if let bundleID = request.bundleID {
+                logger.notice("remote request \(bundleID, privacy: .public) -> \(request.deviceUID ?? "default", privacy: .public)")
+                router.setOutput(app: bundleID, deviceUID: request.deviceUID)
+            }
+            if request.volume != nil || request.muted != nil {
+                logger.notice("remote request volume \(request.volume.map { "\($0)" } ?? "-", privacy: .public) muted \(request.muted.map { "\($0)" } ?? "-", privacy: .public)")
+                router.setSoftwareVolume(request.volume, muted: request.muted)
+            }
         }
     }
 
     /// Decodes and validates a request. An empty device UID means the default output.
+    /// A request must name an app or carry a volume or mute.
     nonisolated static func parseRequest(_ data: Data) -> RemoteRequest? {
         guard var request = try? JSONDecoder().decode(RemoteRequest.self, from: data) else { return nil }
-        request.bundleID = request.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !request.bundleID.isEmpty, request.bundleID.count <= 255 else { return nil }
+        if let bundleID = request.bundleID {
+            let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 255 else { return nil }
+            request.bundleID = trimmed
+        } else {
+            guard request.volume != nil || request.muted != nil else { return nil }
+            request.deviceUID = nil
+        }
         if let uid = request.deviceUID, uid.isEmpty { request.deviceUID = nil }
+        if let volume = request.volume { request.volume = min(max(volume, 0), 100) }
         return request
     }
 
@@ -152,7 +181,10 @@ final class RemoteControl {
             permission: Self.permissionName(router.permissionStatus),
             defaultOutputUID: router.deviceMonitor.defaultOutputUID,
             devices: devices,
-            apps: apps
+            apps: apps,
+            softwareVolume: Self.describeVolume(
+                volume: router.softwareVolume, muted: router.softwareMuted, state: router.softwareVolumeState
+            )
         )
     }
 
@@ -186,6 +218,17 @@ final class RemoteControl {
         case .failed(_, let message): return ("failed", message)
         case .needsPermission: return ("needsPermission", nil)
         }
+    }
+
+    nonisolated static func describeVolume(volume: Int, muted: Bool, state: SoftwareVolumeState) -> RemoteStatus.Volume {
+        let (name, message): (String, String?) = switch state {
+        case .off: ("off", nil)
+        case .on: ("on", nil)
+        case .needsPermission: ("needsPermission", "AudioRouting に「システム音声の録音」の許可が必要です")
+        case .noDevice: ("noDevice", "既定の出力デバイスがありません")
+        case .failed(let message): ("failed", message)
+        }
+        return RemoteStatus.Volume(volume: volume, muted: muted, state: name, message: message)
     }
 
     nonisolated static func permissionName(_ status: AudioCapturePermissionStatus) -> String {

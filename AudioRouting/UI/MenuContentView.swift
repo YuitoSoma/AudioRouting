@@ -27,6 +27,8 @@ struct MenuContentView: View {
 
         Divider()
 
+        softwareVolumeMenu
+
         savedSettingsMenu
 
         loginItemSection
@@ -61,6 +63,47 @@ struct MenuContentView: View {
                 router.requestPermission()
             }
         }
+    }
+
+    /// Mac-wide software volume, for outputs without a volume control (HDMI, capture devices).
+    @ViewBuilder
+    private var softwareVolumeMenu: some View {
+        let level = Binding<Int>(
+            get: { router.softwareVolume },
+            set: { router.setSoftwareVolume($0, muted: false) }
+        )
+        let title = router.softwareMuted ? "Mac 全体の音量（ソフトウェア）: 消音" : "Mac 全体の音量（ソフトウェア）: \(router.softwareVolume)%"
+        Menu(title) {
+            switch router.softwareVolumeState {
+            case .failed(let message):
+                Text("音量を変えられませんでした: \(message)")
+                Divider()
+            case .needsPermission:
+                Text("「システム音声の録音」の許可が必要です")
+                Divider()
+            case .noDevice:
+                Text("既定の出力デバイスがありません")
+                Divider()
+            case .off, .on:
+                EmptyView()
+            }
+            Text("HDMI など音量を変えられない出力用。100% のときは何もしません")
+            Toggle("消音", isOn: Binding(
+                get: { router.softwareMuted },
+                set: { router.setSoftwareVolume(muted: $0) }
+            ))
+            Picker("音量", selection: level) {
+                ForEach(Self.volumeSteps(including: router.softwareVolume), id: \.self) { step in
+                    Text("\(step)%").tag(step)
+                }
+            }
+            .pickerStyle(.inline)
+        }
+    }
+
+    /// 100, 90, ... 0, plus the current value when it is set to something in between (remotely).
+    static func volumeSteps(including current: Int) -> [Int] {
+        Array(Set(Array(stride(from: 100, through: 0, by: -10)) + [current])).sorted(by: >)
     }
 
     /// Every saved route, including apps that are not running, with a way to delete each.

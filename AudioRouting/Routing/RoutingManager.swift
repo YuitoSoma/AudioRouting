@@ -9,6 +9,8 @@ protocol ActiveAudioRoute: AnyObject {
     func stop()
     /// Changes the tapped processes in place (same tap, same aggregate, no gap).
     func updateProcesses(_ processObjectIDs: [AudioObjectID]) throws
+    /// Volume applied to the route's audio (0...1); used by the software volume route.
+    func setGain(_ gain: Float32)
 }
 
 /// Starts a route for a set of process objects to one device. The real one is ProcessRouter.
@@ -17,6 +19,13 @@ protocol AudioRouteFactory {
     /// `onInterrupted` is called if the route's IO stops on its own after it started.
     func startRoute(
         bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice,
+        onInterrupted: @escaping @MainActor () -> Void
+    ) throws -> ActiveAudioRoute
+
+    /// Starts the software volume route: every process except `processObjectIDs` (and
+    /// AudioRouting itself), scaled by `gain`, to `device`. `updateProcesses` changes the exclusions.
+    func startVolumeRoute(
+        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute
 }
@@ -67,6 +76,8 @@ final class RoutingManager {
     private(set) var activeRoutes: [String: DesiredRoute] = [:]
     /// Routes that failed to start, keyed by bundle ID.
     private(set) var failedRoutes: [String: RouteFailure] = [:]
+    /// The Mac-wide software volume route (see SoftwareVolume).
+    private(set) var softwareVolumeState: SoftwareVolumeState = .off
 
     /// Called when `permissionStatus` changes (to start/stop polling for it).
     @ObservationIgnored var onPermissionStatusChange: (@MainActor (AudioCapturePermissionStatus) -> Void)?
@@ -85,6 +96,15 @@ final class RoutingManager {
     @ObservationIgnored private var attempts: [String: Int] = [:]
     @ObservationIgnored private var retryTasks: [String: ScheduledTask] = [:]
     @ObservationIgnored private var wakeTask: ScheduledTask?
+    @ObservationIgnored private var volumeRoute: ActiveAudioRoute?
+    @ObservationIgnored private var volumeRouteDeviceUID: String?
+    @ObservationIgnored private var volumeRouteExcluded: [AudioObjectID] = []
+    @ObservationIgnored private var volumeRouteToken = UUID()
+    @ObservationIgnored private var volumeRouteStartTime: TimeInterval = 0
+    @ObservationIgnored private var volumeAttempts = 0
+    @ObservationIgnored private var volumeRetryTask: ScheduledTask?
+    /// The volume route failed and waits for its retry.
+    @ObservationIgnored private var volumeWaitingForRetry = false
     @ObservationIgnored private let logger = Logger(subsystem: "local.audiorouting", category: "RoutingManager")
 
     init(
@@ -141,6 +161,26 @@ final class RoutingManager {
         settings.pruneDeviceNames()
         store.save(settings)
         clearFailure(bundleID)
+        reconcile()
+    }
+
+    // MARK: Software volume
+
+    var softwareVolume: Int { settings.softwareVolume }
+    var softwareMuted: Bool { settings.softwareMuted }
+
+    /// Sets the Mac-wide software volume (0...100) and/or mute. Nil leaves that value as it is.
+    func setSoftwareVolume(_ volume: Int? = nil, muted: Bool? = nil) {
+        var updated = settings
+        if let volume { updated.softwareVolume = min(max(volume, 0), 100) }
+        if let muted { updated.softwareMuted = muted }
+        guard updated != settings else { return }
+        settings = updated
+        store.save(settings)
+        clearVolumeFailure()
+        if permission.status == .unknown, SoftwareVolume.isNeeded(volume: updated.softwareVolume, muted: updated.softwareMuted) {
+            requestPermission()
+        }
         reconcile()
     }
 
@@ -219,6 +259,110 @@ final class RoutingManager {
         for route in plan.create where !isWaitingForRetry(route.bundleID) {
             startRouter(route)
         }
+        reconcileVolumeRoute()
+    }
+
+    /// Keeps the software volume route in line with the setting, the default output and the
+    /// per-app routes (whose processes it leaves out). A gain change never rebuilds the route.
+    private func reconcileVolumeRoute() {
+        guard SoftwareVolume.isNeeded(volume: settings.softwareVolume, muted: settings.softwareMuted) else {
+            stopVolumeRoute()
+            clearVolumeFailure()
+            softwareVolumeState = .off
+            return
+        }
+        guard permissionStatus == .authorized else {
+            stopVolumeRoute()
+            softwareVolumeState = .needsPermission
+            return
+        }
+        guard let uid = deviceMonitor.defaultOutputUID, let device = deviceMonitor.device(uid: uid) else {
+            stopVolumeRoute()
+            softwareVolumeState = .noDevice
+            return
+        }
+        let gain = SoftwareVolume.gain(volume: settings.softwareVolume, muted: settings.softwareMuted)
+        let excluded = Array(Set(activeRoutes.values.flatMap(\.processObjectIDs))).sorted()
+        if let route = volumeRoute, volumeRouteDeviceUID == uid {
+            route.setGain(gain)
+            guard excluded != volumeRouteExcluded else { return }
+            do {
+                try route.updateProcesses(excluded)
+                volumeRouteExcluded = excluded
+                return
+            } catch {
+                logger.error("update volume route: \(error, privacy: .public); rebuilding")
+            }
+        } else if volumeWaitingForRetry {
+            return
+        }
+        startVolumeRoute(device: device, excluded: excluded, gain: gain)
+    }
+
+    /// Starts the route before stopping the old one (default output changed), so no audio
+    /// plays at full volume in between.
+    private func startVolumeRoute(device: AudioOutputDevice, excluded: [AudioObjectID], gain: Float32) {
+        let token = UUID()
+        do {
+            let route = try factory.startVolumeRoute(
+                excluding: excluded, device: device, gain: gain,
+                onInterrupted: { [weak self] in self?.volumeRouteInterrupted(token: token) }
+            )
+            volumeRoute?.stop()
+            volumeRoute = route
+            volumeRouteDeviceUID = device.uid
+            volumeRouteExcluded = excluded
+            volumeRouteToken = token
+            volumeRouteStartTime = scheduler.now
+            softwareVolumeState = .on(deviceUID: device.uid)
+        } catch {
+            logger.error("start volume route -> \(device.uid, privacy: .public): \(error, privacy: .public)")
+            stopVolumeRoute()
+            recordVolumeFailure(Self.userMessage(error))
+        }
+    }
+
+    private func stopVolumeRoute() {
+        volumeRoute?.stop()
+        volumeRoute = nil
+        volumeRouteDeviceUID = nil
+        volumeRouteExcluded = []
+    }
+
+    private func volumeRouteInterrupted(token: UUID) {
+        guard volumeRouteToken == token, volumeRoute != nil else { return }
+        let ranFor = scheduler.now - volumeRouteStartTime
+        logger.error("volume route interrupted after \(ranFor, privacy: .public) s")
+        stopVolumeRoute()
+        if ranFor >= Self.stableRunTime {
+            volumeAttempts = 0
+            reconcile()
+        } else {
+            recordVolumeFailure("出力が止まりました")
+        }
+    }
+
+    private func recordVolumeFailure(_ message: String) {
+        volumeAttempts += 1
+        volumeRetryTask?.cancel()
+        volumeRetryTask = nil
+        if volumeAttempts <= Self.retryDelays.count {
+            volumeRetryTask = scheduler.schedule(after: Self.retryDelays[volumeAttempts - 1]) { [weak self] in
+                guard let self else { return }
+                self.volumeRetryTask = nil
+                self.volumeWaitingForRetry = false
+                self.reconcile()
+            }
+        }
+        volumeWaitingForRetry = true
+        softwareVolumeState = .failed(message: message)
+    }
+
+    private func clearVolumeFailure() {
+        volumeRetryTask?.cancel()
+        volumeRetryTask = nil
+        volumeWaitingForRetry = false
+        volumeAttempts = 0
     }
 
     /// coreaudiod restarted: every tap, aggregate and process object ID is gone. Drop the stale
@@ -250,6 +394,7 @@ final class RoutingManager {
 
     /// Tears down every route (on quit). Settings are kept.
     func stopAll() {
+        stopVolumeRoute()
         for bundleID in Array(routers.keys) {
             stopRouter(bundleID: bundleID)
         }
@@ -279,7 +424,11 @@ final class RoutingManager {
 
     var overallState: RoutingOverallState {
         if !failedRoutes.isEmpty { return .needsAttention }
-        if permissionStatus != .authorized, !settings.routes.isEmpty { return .needsAttention }
+        if case .failed = softwareVolumeState { return .needsAttention }
+        if permissionStatus != .authorized, !settings.routes.isEmpty || softwareVolumeState == .needsPermission {
+            return .needsAttention
+        }
+        if case .on = softwareVolumeState { return .routing }
         return activeRoutes.isEmpty ? .idle : .routing
     }
 
@@ -348,6 +497,8 @@ final class RoutingManager {
             reconcile()
         } else {
             recordFailure(route, message: "出力が止まりました")
+            // The app is no longer routed: the software volume must cover it again.
+            reconcileVolumeRoute()
         }
     }
 
@@ -392,6 +543,7 @@ final class RoutingManager {
         for bundleID in Set(failedRoutes.keys).union(attempts.keys) {
             clearFailure(bundleID)
         }
+        clearVolumeFailure()
     }
 
     private static func userMessage(_ error: Error) -> String {
