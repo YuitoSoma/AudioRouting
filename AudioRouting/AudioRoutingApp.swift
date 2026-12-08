@@ -37,6 +37,8 @@ final class AppModel {
     /// the saved settings and nothing is monitored.
     let routingManager: RoutingManager?
     let loginItem = LoginItemController(service: MainAppLoginItemService())
+    /// Lets MacRemoteViewer (over SSH) read and change the routes; see RemoteControl.
+    private var remoteControl: RemoteControl?
     private(set) var inactiveReason = ""
     private var restartObservation: AudioObservation?
     private var permissionTimer: Timer?
@@ -79,10 +81,15 @@ final class AppModel {
         routingManager.reconcile()
         updatePermissionPolling(routingManager.permissionStatus)
 
+        let remote = RemoteControl(router: routingManager)
+        remote.start()
+        remoteControl = remote
+
         restartObservation = system.observeServiceRestart { [routingManager] in
             routingManager.audioServiceRestarted()
         }
-        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager] in
+        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager, remote] in
+            remote.stop()
             routingManager.stopAll()
         }
         observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { [routingManager] in

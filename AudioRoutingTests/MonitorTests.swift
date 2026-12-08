@@ -236,21 +236,21 @@ final class AppOwnerResolverTests: XCTestCase {
 
     @MainActor
     func testUnknownAppIsNotCachedSoItIsResolvedAgainLater() {
-        var known = false
-        var lookups = 0
+        final class Lookup { var known = false; var count = 0 }
+        let lookup = Lookup()
         let resolver = AppOwnerResolver { _ in
-            lookups += 1
-            return known ? .init(policy: .regular, bundlePath: "/Applications/Late.app") : nil
+            lookup.count += 1
+            return lookup.known ? .init(policy: .regular, bundlePath: "/Applications/Late.app") : nil
         }
 
         XCTAssertFalse(resolver.owner(pid: 4242, bundleID: "com.example.late").isUserApp)
         XCTAssertTrue(resolver.cachedPIDs.isEmpty, "an app NSRunningApplication does not know yet is not cached")
 
-        known = true
+        lookup.known = true
         XCTAssertTrue(resolver.owner(pid: 4242, bundleID: "com.example.late").isUserApp)
         XCTAssertEqual(resolver.cachedPIDs, [4242])
         _ = resolver.owner(pid: 4242, bundleID: "com.example.late")
-        XCTAssertEqual(lookups, 2, "cached once known")
+        XCTAssertEqual(lookup.count, 2, "cached once known")
 
         resolver.removeAll()
         XCTAssertTrue(resolver.cachedPIDs.isEmpty)
