@@ -289,7 +289,7 @@ final class ProcessRouter: ActiveAudioRoute {
     ///
     /// The tap's streams are the last `tapStreamCount` input buffers. Counting from the end works
     /// whether the HAL passes the disabled device-input buffers (with no data) or leaves them out.
-    nonisolated static func makeIOBlock(tapStreamCount: Int, stereo: StereoPair, gain: GainRamp, meter: PeakMeter?) -> AudioDeviceIOBlock {
+    nonisolated static func makeIOBlock(tapStreamCount: Int, stereo: StereoPair, gain: GainRamp = GainRamp(), meter: PeakMeter?) -> AudioDeviceIOBlock {
         { _, input, _, output, _ in
             let skip = max(0, Int(input.pointee.mNumberBuffers) - tapStreamCount)
             AudioBufferCopy.copy(from: input, to: output, skipInputBuffers: skip, stereo: stereo)
