@@ -70,6 +70,25 @@ enum AudioBufferCopy {
         }
     }
 
+    /// Multiplies every sample by a gain that moves linearly from `from` to `to` over the buffer
+    /// (no click when the volume changes). Does nothing at a steady gain of 1. Real-time safe.
+    static func applyGain(to list: UnsafeMutablePointer<AudioBufferList>, from: Float32, to: Float32) {
+        if from == 1, to == 1 { return }
+        for buffer in UnsafeMutableAudioBufferListPointer(list) {
+            let channels = Int(buffer.mNumberChannels)
+            guard channels > 0, let data = buffer.mData?.assumingMemoryBound(to: Float32.self) else { continue }
+            let frames = Int(buffer.mDataByteSize) / (MemoryLayout<Float32>.size * channels)
+            guard frames > 0 else { continue }
+            let step = (to - from) / Float32(frames)
+            for frame in 0..<frames {
+                let gain = from + step * Float32(frame + 1)
+                for c in 0..<channels {
+                    data[frame * channels + c] *= gain
+                }
+            }
+        }
+    }
+
     /// Highest absolute Float32 sample across all buffers. Real-time safe.
     static func peak(of list: UnsafeMutablePointer<AudioBufferList>) -> Float32 {
         var peak: Float32 = 0

@@ -1,0 +1,245 @@
+import CoreAudio
+import XCTest
+@testable import AudioRouting
+
+/// The Mac-wide software volume: the route's life in RoutingManager, the remote requests and the gain.
+@MainActor
+final class SoftwareVolumeTests: XCTestCase {
+    private var system: MockAudioSystem!
+    private var factory: MockRouteFactory!
+    private var permission: MockPermission!
+    private var store: MemorySettingsStore!
+    private var scheduler: ManualScheduler!
+
+    override func setUp() async throws {
+        system = MockAudioSystem()
+        system.devices = [.mock(1, "speakers"), .mock(2, "headphones"), .mock(3, "hdmi")]
+        system.defaultUID = "hdmi"
+        system.processes = [
+            .mock(10, pid: 100, "com.spotify.client"),
+            .mock(20, pid: 200, "us.zoom.xos"),
+        ]
+        factory = MockRouteFactory()
+        permission = MockPermission(.authorized)
+        store = MemorySettingsStore()
+        scheduler = ManualScheduler()
+    }
+
+    private func makeManager() -> RoutingManager {
+        let manager = RoutingManager(
+            deviceMonitor: AudioDeviceMonitor(system: system),
+            processMonitor: AudioProcessMonitor(system: system, ownPID: 999, appName: { $0.bundleID }),
+            factory: factory,
+            permission: permission,
+            store: store,
+            scheduler: scheduler
+        )
+        manager.reconcile()
+        return manager
+    }
+
+    func testNoRouteAtFullVolume() {
+        let manager = makeManager()
+
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+        XCTAssertEqual(manager.softwareVolumeState, .off)
+        XCTAssertEqual(manager.overallState, .idle)
+    }
+
+    func testLoweringVolumeStartsRouteToDefaultOutputAndSaves() throws {
+        let manager = makeManager()
+
+        manager.setSoftwareVolume(50)
+
+        let route = try XCTUnwrap(factory.runningVolume.first)
+        XCTAssertEqual(route.deviceUID, "hdmi")
+        XCTAssertEqual(route.gain, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(route.processObjectIDs, [], "nothing routed elsewhere to leave out")
+        XCTAssertEqual(store.stored.softwareVolume, 50)
+        XCTAssertEqual(manager.softwareVolumeState, .on(deviceUID: "hdmi"))
+        XCTAssertEqual(manager.overallState, .routing)
+    }
+
+    func testChangingVolumeKeepsRouteAndChangesGain() throws {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+
+        manager.setSoftwareVolume(20)
+        manager.setSoftwareVolume(muted: true)
+
+        XCTAssertEqual(factory.started.count, 1, "no new tap for a volume change")
+        XCTAssertEqual(try XCTUnwrap(factory.runningVolume.first).gain, 0)
+        manager.setSoftwareVolume(muted: false)
+        XCTAssertEqual(try XCTUnwrap(factory.runningVolume.first).gain, 0.04, accuracy: 0.0001)
+    }
+
+    func testBackToFullVolumeStopsRoute() {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+
+        manager.setSoftwareVolume(100)
+
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+        XCTAssertEqual(manager.softwareVolumeState, .off)
+    }
+
+    func testMutedAtFullVolumeStillNeedsRoute() {
+        let manager = makeManager()
+
+        manager.setSoftwareVolume(muted: true)
+
+        XCTAssertEqual(factory.runningVolume.first?.gain, 0)
+    }
+
+    func testRestoresSavedVolumeOnLaunch() {
+        store.stored = AppRoutingSettings(softwareVolume: 30)
+
+        _ = makeManager()
+
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["hdmi"])
+    }
+
+    func testLeavesOutAppsRoutedToOtherDevices() throws {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        let route = try XCTUnwrap(factory.runningVolume.first)
+        XCTAssertEqual(route.processObjectIDs, [10])
+        XCTAssertEqual(route.updateCount, 1, "updated in place")
+
+        manager.revertToDefault(app: "com.spotify.client")
+        XCTAssertEqual(route.processObjectIDs, [])
+        XCTAssertEqual(factory.runningVolume.count, 1)
+    }
+
+    func testDefaultOutputChangeMovesRouteStartingNewFirst() {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+
+        system.defaultUID = "speakers"
+        system.notifyDevices()
+
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["speakers"])
+        XCTAssertEqual(Array(factory.events.suffix(2)), [
+            "start \(SoftwareVolume.routeName) speakers",
+            "stop \(SoftwareVolume.routeName) hdmi",
+        ])
+        XCTAssertEqual(manager.softwareVolumeState, .on(deviceUID: "speakers"))
+    }
+
+    func testNeedsPermission() {
+        permission.status = .denied
+        let manager = makeManager()
+
+        manager.setSoftwareVolume(50)
+
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+        XCTAssertEqual(manager.softwareVolumeState, .needsPermission)
+        XCTAssertEqual(manager.overallState, .needsAttention)
+    }
+
+    func testFailureRetriesAfterDelay() {
+        factory.failVolumeRoute = true
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+        guard case .failed = manager.softwareVolumeState else {
+            return XCTFail("expected failed, got \(manager.softwareVolumeState)")
+        }
+        XCTAssertEqual(manager.overallState, .needsAttention)
+
+        manager.reconcile()
+        XCTAssertEqual(factory.startAttempts, 1, "waits for the retry")
+
+        factory.failVolumeRoute = false
+        scheduler.advance(by: RoutingManager.retryDelays[0])
+        XCTAssertEqual(factory.runningVolume.count, 1)
+        XCTAssertEqual(manager.softwareVolumeState, .on(deviceUID: "hdmi"))
+    }
+
+    func testStopAllStopsVolumeRoute() {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+
+        manager.stopAll()
+
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+    }
+
+    // MARK: Remote
+
+    func testRemoteRequestSetsVolumeAndStatusReportsIt() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SoftwareVolumeTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let manager = makeManager()
+        let remote = RemoteControl(router: manager, folder: folder, pid: 1)
+        remote.tick()
+        var status = try JSONDecoder().decode(RemoteStatus.self, from: Data(contentsOf: remote.statusURL))
+        XCTAssertEqual(status.softwareVolume, RemoteStatus.Volume(volume: 100, muted: false, state: "off", message: nil))
+
+        try #"{"volume":35,"muted":false}"#.write(
+            to: remote.requestsURL.appendingPathComponent("1.json"), atomically: true, encoding: .utf8
+        )
+        remote.tick()
+
+        XCTAssertEqual(manager.softwareVolume, 35)
+        status = try JSONDecoder().decode(RemoteStatus.self, from: Data(contentsOf: remote.statusURL))
+        XCTAssertEqual(status.softwareVolume?.volume, 35)
+        XCTAssertEqual(status.softwareVolume?.state, "on")
+    }
+
+    func testParseVolumeRequests() {
+        XCTAssertEqual(RemoteControl.parseRequest(Data(#"{"volume":150}"#.utf8)), RemoteRequest(volume: 100))
+        XCTAssertEqual(RemoteControl.parseRequest(Data(#"{"muted":true}"#.utf8)), RemoteRequest(muted: true))
+        XCTAssertNil(RemoteControl.parseRequest(Data(#"{"deviceUID":"hdmi"}"#.utf8)), "names no app and no volume")
+        XCTAssertNil(RemoteControl.parseRequest(Data("{}".utf8)))
+        XCTAssertEqual(
+            RemoteControl.parseRequest(Data(#"{"bundleID":"a.app","deviceUID":"hdmi"}"#.utf8)),
+            RemoteRequest(bundleID: "a.app", deviceUID: "hdmi")
+        )
+    }
+
+    func testOldSettingsLoadAtFullVolume() throws {
+        let old = Data(#"{"routes":{"a.app":"hdmi"}}"#.utf8)
+        let settings = try JSONDecoder().decode(AppRoutingSettings.self, from: old)
+        XCTAssertEqual(settings.softwareVolume, 100)
+        XCTAssertFalse(settings.softwareMuted)
+    }
+
+    // MARK: Gain
+
+    func testGainCurve() {
+        XCTAssertEqual(SoftwareVolume.gain(volume: 100, muted: false), 1)
+        XCTAssertEqual(SoftwareVolume.gain(volume: 50, muted: false), 0.25)
+        XCTAssertEqual(SoftwareVolume.gain(volume: 0, muted: false), 0)
+        XCTAssertEqual(SoftwareVolume.gain(volume: 80, muted: true), 0)
+        XCTAssertFalse(SoftwareVolume.isNeeded(volume: 100, muted: false))
+        XCTAssertTrue(SoftwareVolume.isNeeded(volume: 99, muted: false))
+    }
+
+    func testGainRampMovesToTargetOnce() {
+        let ramp = GainRamp(1)
+        ramp.set(0.5)
+        XCTAssertEqual(ramp.next().from, 1)
+        XCTAssertEqual(ramp.next().from, 0.5)
+        ramp.set(7)
+        XCTAssertEqual(ramp.target, 1, "clamped")
+    }
+
+    func testApplyGainRampsAcrossFrames() {
+        let frames = 4
+        let samples = UnsafeMutablePointer<Float32>.allocate(capacity: frames * 2)
+        defer { samples.deallocate() }
+        samples.initialize(repeating: 1, count: frames * 2)
+        let list = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { free(list.unsafeMutablePointer) }
+        list[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 2 * MemoryLayout<Float32>.size), mData: samples)
+
+        AudioBufferCopy.applyGain(to: list.unsafeMutablePointer, from: 1, to: 0)
+
+        XCTAssertEqual((0..<frames).map { samples[$0 * 2] }, [0.75, 0.5, 0.25, 0])
+        XCTAssertEqual((0..<frames).map { samples[$0 * 2 + 1] }, [0.75, 0.5, 0.25, 0])
+    }
+}

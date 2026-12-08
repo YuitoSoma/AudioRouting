@@ -26,6 +26,19 @@
 - 「ログイン時に起動」はメニューで切り替えます（初期値はオフ）。
 - 設定は UserDefaults の `AppRoutingSettings` に JSON で保存されます（`routes`: バンドルID → デバイスUID、`deviceNames`: デバイスUID → 名前。`deviceNames` のない古い設定もそのまま読めます）。
 
+## Mac 全体の音量（ソフトウェア、0.4.0〜）
+
+HDMI（テレビ・キャプチャー機器など）のように音量を変えられない出力では、macOS の音量を動かしても何も変わりません。
+メニューの「Mac 全体の音量（ソフトウェア）」で音量（100〜0%）と消音を選ぶと、AudioRouting がほかのアプリの音をまとめて
+（グローバルな Process Tap、元の出力はミュート）その音量にして既定の出力へ流します。
+
+- 100% で消音でないときは Tap を作りません（音の経路に何も足しません）。
+- 音量の変更では Tap を作り直さず、IOProc の中で音量だけ変えます（バッファーの間で徐々に変えるのでプツッと鳴りません）。
+- 既定の出力が変わったら、新しい出力へのルートを作ってから古いものを止めます。
+- 別のデバイスへ振り分けたアプリと AudioRouting 自身は対象外です（システムの音量と同じく、既定の出力のための音量です）。
+- 音量の目盛りは 2 乗（50% ≒ -12 dB）です。設定は `AppRoutingSettings` の `softwareVolume`・`softwareMuted` に保存します。
+- 「システム音声の録音」の許可が必要です。
+
 ## リモート操作（MacRemoteViewer などから）
 
 ネットワークの待ち受けは作らず、ファイルで受け渡しします。SSH でログインできる相手（自分の PC の MacRemoteViewer など）が使えます。
@@ -36,8 +49,9 @@
 ```
 
 - `status.json`: `devices`（`uid`・`name`）、`apps`（`bundleID`・`name`・`running`・`playing`・`deviceUID`・`state`・`message`）、
-  `defaultOutputUID`、`permission`、`pid`。`apps` は音声クライアントを持つ起動中のアプリと、出力先を保存済みのアプリです。終了時に削除します。
+  `defaultOutputUID`、`permission`、`pid`、`softwareVolume`（`volume`・`muted`・`state`（off/on/needsPermission/noDevice/failed）・`message`、0.4.0〜）。`apps` は音声クライアントを持つ起動中のアプリと、出力先を保存済みのアプリです。終了時に削除します。
 - 依頼: `{"bundleID":"com.spotify.client","deviceUID":"<uid>"}`。`deviceUID` が `null` か空なら「既定の出力」に戻します。
+  Mac 全体の音量は `{"volume":40,"muted":false}`（どちらか片方でも可、0.4.0〜）。
   ファイル名の順に適用します。書きかけを読まないよう、`.` で始まる名前で書いてから `*.json` に名前を変えてください。
 - フォルダーは所有者だけが読み書きできます（0700）。
 

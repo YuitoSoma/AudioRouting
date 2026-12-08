@@ -10,8 +10,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     ARCHS: arm64
-    MARKETING_VERSION: "0.3.0"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "4"
     # Local self-signed certificate (login keychain). A stable identity keeps the
     # "System Audio Recording" permission across rebuilds; ad-hoc signing lost it every build.
     # Local use only (decided 2026-10-27); bundle ID local.audiorouting.AudioRouting.

@@ -5,17 +5,25 @@ struct AppRoutingSettings: Codable, Equatable, Sendable {
     var routes: [String: String] = [:]
     /// Last known name of each device UID, so a disconnected device is shown by name, not UID.
     var deviceNames: [String: String] = [:]
+    /// Mac-wide software volume, 0...100 (see SoftwareVolume).
+    var softwareVolume: Int = 100
+    var softwareMuted: Bool = false
 
-    init(routes: [String: String] = [:], deviceNames: [String: String] = [:]) {
+    init(routes: [String: String] = [:], deviceNames: [String: String] = [:],
+         softwareVolume: Int = 100, softwareMuted: Bool = false) {
         self.routes = routes
         self.deviceNames = deviceNames
+        self.softwareVolume = softwareVolume
+        self.softwareMuted = softwareMuted
     }
 
-    /// Settings saved before `deviceNames` existed have only `routes`.
+    /// Older settings lack `deviceNames` and the software volume.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         routes = try container.decodeIfPresent([String: String].self, forKey: .routes) ?? [:]
         deviceNames = try container.decodeIfPresent([String: String].self, forKey: .deviceNames) ?? [:]
+        softwareVolume = min(max(try container.decodeIfPresent(Int.self, forKey: .softwareVolume) ?? 100, 0), 100)
+        softwareMuted = try container.decodeIfPresent(Bool.self, forKey: .softwareMuted) ?? false
     }
 
     /// Keeps names only for devices some route still uses.

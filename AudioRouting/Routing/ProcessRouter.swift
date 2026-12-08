@@ -3,6 +3,14 @@ import CoreAudio
 import Foundation
 import os
 
+/// What a route's process tap covers.
+enum TapTarget: Equatable, Sendable {
+    /// These processes (one app and its helpers).
+    case processes([AudioObjectID])
+    /// Every process except these and AudioRouting itself (the Mac-wide software volume).
+    case allExcept([AudioObjectID])
+}
+
 /// Sends one app's audio to one output device:
 /// process tap (original output muted) -> private aggregate device (output device + tap) -> IOProc
 /// copying the tap's input to the device's output.
@@ -14,6 +22,9 @@ import os
 final class ProcessRouter: ActiveAudioRoute {
     let bundleID: String
     let deviceUID: String
+    private(set) var target: TapTarget
+    /// Volume applied in the IOProc (1 = unchanged).
+    let gain: GainRamp
 
     private(set) var tapID = AudioObjectID(kAudioObjectUnknown)
     private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -34,27 +45,52 @@ final class ProcessRouter: ActiveAudioRoute {
     private var pendingHealthCheck: DispatchWorkItem?
     private let logger = Logger(subsystem: "local.audiorouting", category: "ProcessRouter")
 
-    init(
+    convenience init(
         bundleID: String,
         processObjectIDs: [AudioObjectID],
         device: AudioOutputDevice,
         metering: Bool = false,
         onInterrupted: (@MainActor () -> Void)? = nil
     ) throws {
+        try self.init(bundleID: bundleID, target: .processes(processObjectIDs), device: device,
+                      metering: metering, onInterrupted: onInterrupted)
+    }
+
+    init(
+        bundleID: String,
+        target: TapTarget,
+        device: AudioOutputDevice,
+        gain: Float32 = 1,
+        metering: Bool = false,
+        onInterrupted: (@MainActor () -> Void)? = nil
+    ) throws {
         self.bundleID = bundleID
+        self.target = target
         deviceUID = device.uid
+        self.gain = GainRamp(gain)
         meter = metering ? PeakMeter() : nil
         self.onInterrupted = onInterrupted
         do {
-            try start(processObjectIDs: processObjectIDs, device: device)
+            try start(device: device)
         } catch {
             stop()
             throw error
         }
     }
 
-    private func makeTapDescription(processObjectIDs: [AudioObjectID]) -> CATapDescription {
-        let tap = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
+    private func makeTapDescription(_ target: TapTarget) throws -> CATapDescription {
+        let tap: CATapDescription
+        switch target {
+        case .processes(let ids):
+            tap = CATapDescription(stereoMixdownOfProcesses: ids)
+        case .allExcept(let ids):
+            // AudioRouting's own output (this route and the per-app routes) must never be tapped:
+            // the global tap would mute it and play it again, over and over.
+            guard let own = Self.ownProcessObject() else {
+                throw CoreAudioError(status: kAudioHardwareBadObjectError, operation: "find own audio process")
+            }
+            tap = CATapDescription(stereoGlobalTapButExcludeProcesses: Array(Set(ids + [own])).sorted())
+        }
         tap.uuid = tapUUID
         tap.name = "AudioRouting \(bundleID)"
         tap.muteBehavior = .mutedWhenTapped
@@ -62,8 +98,22 @@ final class ProcessRouter: ActiveAudioRoute {
         return tap
     }
 
-    private func start(processObjectIDs: [AudioObjectID], device: AudioOutputDevice) throws {
-        let tap = makeTapDescription(processObjectIDs: processObjectIDs)
+    /// This process's Core Audio process object (it exists once the process has talked to the HAL).
+    static func ownProcessObject() -> AudioObjectID? {
+        var pid = ProcessInfo.processInfo.processIdentifier
+        var object = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = CoreAudioProperty.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address,
+            UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object
+        )
+        guard status == noErr, object != kAudioObjectUnknown else { return nil }
+        return object
+    }
+
+    private func start(device: AudioOutputDevice) throws {
+        let tap = try makeTapDescription(target)
         try call("AudioHardwareCreateProcessTap") { AudioHardwareCreateProcessTap(tap, &tapID) }
 
         let description: [String: Any] = [
@@ -93,7 +143,7 @@ final class ProcessRouter: ActiveAudioRoute {
         let tapStreamCount = max(1, aggregateInputStreams - deviceInputStreamCount)
         stereo = Self.preferredStereo(of: device.objectID)
 
-        let ioBlock = Self.makeIOBlock(tapStreamCount: tapStreamCount, stereo: stereo, meter: meter)
+        let ioBlock = Self.makeIOBlock(tapStreamCount: tapStreamCount, stereo: stereo, gain: gain, meter: meter)
         // No dispatch queue: the HAL calls the block directly on its real-time IO thread.
         try call("AudioDeviceCreateIOProcIDWithBlock") {
             AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil, ioBlock)
@@ -112,11 +162,17 @@ final class ProcessRouter: ActiveAudioRoute {
 
     /// Changes which processes are tapped without destroying the tap or the aggregate device, so a
     /// new helper process joins the route with no gap and no audio leaking to the default output.
+    /// For an `allExcept` route the IDs are the processes to leave out.
     func updateProcesses(_ processObjectIDs: [AudioObjectID]) throws {
         guard tapID != kAudioObjectUnknown else {
             throw CoreAudioError(status: kAudioHardwareBadObjectError, operation: "update tap")
         }
-        let tap = makeTapDescription(processObjectIDs: processObjectIDs)
+        let newTarget: TapTarget
+        switch target {
+        case .processes: newTarget = .processes(processObjectIDs)
+        case .allExcept: newTarget = .allExcept(processObjectIDs)
+        }
+        let tap = try makeTapDescription(newTarget)
         var address = CoreAudioProperty.address(kAudioTapPropertyDescription)
         var reference = Unmanaged.passUnretained(tap)
         try call("set kAudioTapPropertyDescription") {
@@ -124,6 +180,7 @@ final class ProcessRouter: ActiveAudioRoute {
                 tapID, &address, 0, nil, UInt32(MemoryLayout<Unmanaged<CATapDescription>>.size), &reference
             )
         }
+        target = newTarget
         logger.info("\(self.bundleID, privacy: .public): tap now covers \(processObjectIDs.count, privacy: .public) processes")
     }
 
@@ -136,6 +193,10 @@ final class ProcessRouter: ActiveAudioRoute {
         let status = AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &reference)
         guard status == noErr, let tap = reference?.takeRetainedValue() else { return nil }
         return tap.processes
+    }
+
+    func setGain(_ value: Float32) {
+        gain.set(value)
     }
 
     /// True while the aggregate device exists and its IO is running.
@@ -228,10 +289,12 @@ final class ProcessRouter: ActiveAudioRoute {
     ///
     /// The tap's streams are the last `tapStreamCount` input buffers. Counting from the end works
     /// whether the HAL passes the disabled device-input buffers (with no data) or leaves them out.
-    nonisolated static func makeIOBlock(tapStreamCount: Int, stereo: StereoPair, meter: PeakMeter?) -> AudioDeviceIOBlock {
+    nonisolated static func makeIOBlock(tapStreamCount: Int, stereo: StereoPair, gain: GainRamp, meter: PeakMeter?) -> AudioDeviceIOBlock {
         { _, input, _, output, _ in
             let skip = max(0, Int(input.pointee.mNumberBuffers) - tapStreamCount)
             AudioBufferCopy.copy(from: input, to: output, skipInputBuffers: skip, stereo: stereo)
+            let (from, to) = gain.next()
+            AudioBufferCopy.applyGain(to: output, from: from, to: to)
             if let meter {
                 meter.record(AudioBufferCopy.peak(of: output))
             }
@@ -313,6 +376,42 @@ final class ProcessRouter: ActiveAudioRoute {
     }
 }
 
+/// A volume set from the main thread and applied on the real-time IO thread. Each IO cycle ramps
+/// from the last applied value to the current one, so a change does not click.
+final class GainRamp: Sendable {
+    private struct State: Sendable {
+        var target: Float32
+        var applied: Float32
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(_ value: Float32 = 1) {
+        let clamped = GainRamp.clamp(value)
+        state = OSAllocatedUnfairLock(initialState: State(target: clamped, applied: clamped))
+    }
+
+    var target: Float32 { state.withLock { $0.target } }
+
+    func set(_ value: Float32) {
+        let clamped = Self.clamp(value)
+        state.withLock { $0.target = clamped }
+    }
+
+    /// The gain at the start and at the end of this IO cycle. The lock is held only for a copy.
+    func next() -> (from: Float32, to: Float32) {
+        state.withLock { state in
+            let from = state.applied
+            state.applied = state.target
+            return (from, state.target)
+        }
+    }
+
+    private static func clamp(_ value: Float32) -> Float32 {
+        value.isFinite ? min(max(value, 0), 1) : 1
+    }
+}
+
 /// Highest absolute sample level seen since the last `reset()`, written from the real-time IO
 /// thread and read from the main thread. The IO side only ever *tries* the lock, so it never
 /// blocks; a skipped update is harmless for a level indicator.
@@ -337,5 +436,13 @@ struct ProcessRouterFactory: AudioRouteFactory {
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute {
         try ProcessRouter(bundleID: bundleID, processObjectIDs: processObjectIDs, device: device, onInterrupted: onInterrupted)
+    }
+
+    func startVolumeRoute(
+        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        onInterrupted: @escaping @MainActor () -> Void
+    ) throws -> ActiveAudioRoute {
+        try ProcessRouter(bundleID: SoftwareVolume.routeName, target: .allExcept(processObjectIDs), device: device,
+                          gain: gain, onInterrupted: onInterrupted)
     }
 }
