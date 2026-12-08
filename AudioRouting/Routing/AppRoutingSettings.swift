@@ -3,6 +3,26 @@ import Foundation
 /// Saved routing: app bundle ID -> output device UID. Apps not listed use the system default output.
 struct AppRoutingSettings: Codable, Equatable, Sendable {
     var routes: [String: String] = [:]
+    /// Last known name of each device UID, so a disconnected device is shown by name, not UID.
+    var deviceNames: [String: String] = [:]
+
+    init(routes: [String: String] = [:], deviceNames: [String: String] = [:]) {
+        self.routes = routes
+        self.deviceNames = deviceNames
+    }
+
+    /// Settings saved before `deviceNames` existed have only `routes`.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        routes = try container.decodeIfPresent([String: String].self, forKey: .routes) ?? [:]
+        deviceNames = try container.decodeIfPresent([String: String].self, forKey: .deviceNames) ?? [:]
+    }
+
+    /// Keeps names only for devices some route still uses.
+    mutating func pruneDeviceNames() {
+        let used = Set(routes.values)
+        deviceNames = deviceNames.filter { used.contains($0.key) }
+    }
 }
 
 protocol SettingsStore {

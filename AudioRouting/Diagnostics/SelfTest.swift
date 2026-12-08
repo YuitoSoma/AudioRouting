@@ -125,7 +125,7 @@ enum SelfTest {
 
         let router: ProcessRouter
         do {
-            router = try ProcessRouter(bundleID: "self-test", processObjectIDs: [process.objectID], device: device)
+            router = try ProcessRouter(bundleID: "self-test", processObjectIDs: [process.objectID], device: device, metering: true)
         } catch {
             report.check("\(label): start", false, "\(error)")
             return
@@ -134,10 +134,23 @@ enum SelfTest {
                      AudioDiagnostics.tapCount() == baselineTaps + 1 && AudioDiagnostics.ownAggregateCount() == baselineAggregates + 1,
                      "taps \(baselineTaps)->\(AudioDiagnostics.tapCount()), aggregates \(baselineAggregates)->\(AudioDiagnostics.ownAggregateCount())")
 
-        let gotSignal = await AudioDiagnostics.waitUntil(seconds: 3) { router.meter.peak > 0.0005 }
-        let running: UInt32 = (try? CoreAudioProperty.value(router.aggregateID, kAudioDevicePropertyDeviceIsRunningSomewhere, initial: 0)) ?? 0
+        report.note("\(label): stereo ch \(router.stereo.left + 1)/\(router.stereo.right + 1), device input streams \(router.deviceInputStreamCount)\(router.deviceInputsDisabled ? " (off)" : "")")
+        let gotSignal = await AudioDiagnostics.waitUntil(seconds: 3) { (router.meter?.peak ?? 0) > 0.0005 }
+        let running: UInt32 = (try? CoreAudioProperty.value(router.aggregateID, kAudioDevicePropertyDeviceIsRunningSomewhere, initial: UInt32(0))) ?? 0
         report.check("\(label): IO running", running == 1)
-        report.check("\(label): audio reaches device", gotSignal, String(format: "peak %.4f", router.meter.peak))
+        report.check("\(label): audio reaches device", gotSignal, String(format: "peak %.4f", router.meter?.peak ?? 0))
+
+        // Re-setting the tapped processes must keep the same tap and aggregate running.
+        let tapBefore = router.tapID
+        do {
+            try router.updateProcesses([process.objectID])
+            let stillRunning = await AudioDiagnostics.waitUntil(seconds: 1) { router.isHealthy }
+            report.check("\(label): tap updated in place", router.tapID == tapBefore && stillRunning
+                         && router.tappedProcesses() == [process.objectID],
+                         "processes \(router.tappedProcesses() ?? [])")
+        } catch {
+            report.check("\(label): tap updated in place", false, "\(error)")
+        }
 
         router.stop()
         report.check("\(label): teardown calls succeeded", router.teardownErrors.isEmpty,

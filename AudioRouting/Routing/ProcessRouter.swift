@@ -18,14 +18,33 @@ final class ProcessRouter: ActiveAudioRoute {
     private(set) var tapID = AudioObjectID(kAudioObjectUnknown)
     private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
-    /// Peak level of the audio written to the device, for diagnostics.
-    let meter = PeakMeter()
-    private let ioQueue = DispatchQueue(label: "local.audiorouting.ioproc", qos: .userInteractive)
+    private let tapUUID = UUID()
+    /// Peak level of the audio written to the device. Only measured when created with `metering`
+    /// (self-test and integration tests): it costs a pass over every output buffer.
+    let meter: PeakMeter?
+    /// The output channels the stereo mixdown is written to.
+    private(set) var stereo = StereoPair.first
+    /// Leading input buffers that belong to the output device's own inputs (not the tap).
+    private(set) var deviceInputStreamCount = 0
+    /// Whether the output device's input streams were switched off for the IOProc.
+    private(set) var deviceInputsDisabled = false
+
+    private let onInterrupted: (@MainActor () -> Void)?
+    private var healthObservations: [AudioObservation] = []
+    private var pendingHealthCheck: DispatchWorkItem?
     private let logger = Logger(subsystem: "local.audiorouting", category: "ProcessRouter")
 
-    init(bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice) throws {
+    init(
+        bundleID: String,
+        processObjectIDs: [AudioObjectID],
+        device: AudioOutputDevice,
+        metering: Bool = false,
+        onInterrupted: (@MainActor () -> Void)? = nil
+    ) throws {
         self.bundleID = bundleID
         deviceUID = device.uid
+        meter = metering ? PeakMeter() : nil
+        self.onInterrupted = onInterrupted
         do {
             try start(processObjectIDs: processObjectIDs, device: device)
         } catch {
@@ -34,12 +53,17 @@ final class ProcessRouter: ActiveAudioRoute {
         }
     }
 
-    private func start(processObjectIDs: [AudioObjectID], device: AudioOutputDevice) throws {
+    private func makeTapDescription(processObjectIDs: [AudioObjectID]) -> CATapDescription {
         let tap = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
-        tap.uuid = UUID()
+        tap.uuid = tapUUID
         tap.name = "AudioRouting \(bundleID)"
         tap.muteBehavior = .mutedWhenTapped
         tap.isPrivate = true
+        return tap
+    }
+
+    private func start(processObjectIDs: [AudioObjectID], device: AudioOutputDevice) throws {
+        let tap = makeTapDescription(processObjectIDs: processObjectIDs)
         try call("AudioHardwareCreateProcessTap") { AudioHardwareCreateProcessTap(tap, &tapID) }
 
         let description: [String: Any] = [
@@ -55,7 +79,7 @@ final class ProcessRouter: ActiveAudioRoute {
             kAudioAggregateDeviceTapListKey: [
                 [
                     kAudioSubTapDriftCompensationKey: true,
-                    kAudioSubTapUIDKey: tap.uuid.uuidString,
+                    kAudioSubTapUIDKey: tapUUID.uuidString,
                 ],
             ],
         ]
@@ -63,14 +87,96 @@ final class ProcessRouter: ActiveAudioRoute {
             AudioHardwareCreateAggregateDevice(description as CFDictionary, &aggregateID)
         }
 
-        let skipInputBuffers = Self.inputStreamCount(of: device.objectID)
-        let ioBlock = Self.makeIOBlock(skipInputBuffers: skipInputBuffers, meter: meter)
+        deviceInputStreamCount = Self.streamCount(of: device.objectID, scope: kAudioObjectPropertyScopeInput)
+        let aggregateInputStreams = Self.streamCount(of: aggregateID, scope: kAudioObjectPropertyScopeInput)
+        // The tap's streams come after the device's own input streams.
+        let tapStreamCount = max(1, aggregateInputStreams - deviceInputStreamCount)
+        stereo = Self.preferredStereo(of: device.objectID)
+
+        let ioBlock = Self.makeIOBlock(tapStreamCount: tapStreamCount, stereo: stereo, meter: meter)
+        // No dispatch queue: the HAL calls the block directly on its real-time IO thread.
         try call("AudioDeviceCreateIOProcIDWithBlock") {
-            AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, ioQueue, ioBlock)
+            AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil, ioBlock)
+        }
+
+        if deviceInputStreamCount > 0, aggregateInputStreams > deviceInputStreamCount, let ioProcID {
+            deviceInputsDisabled = disableDeviceInputs(
+                ioProcID: ioProcID, totalStreams: aggregateInputStreams, deviceStreams: deviceInputStreamCount
+            )
         }
 
         try call("AudioDeviceStart") { AudioDeviceStart(aggregateID, ioProcID) }
-        logger.info("routing \(self.bundleID) -> \(self.deviceUID)")
+        observeHealth()
+        logger.info("routing \(self.bundleID, privacy: .public) -> \(self.deviceUID, privacy: .public) (stereo ch \(self.stereo.left + 1, privacy: .public)/\(self.stereo.right + 1, privacy: .public), device inputs \(self.deviceInputStreamCount, privacy: .public)\(self.deviceInputsDisabled ? " off" : "", privacy: .public))")
+    }
+
+    /// Changes which processes are tapped without destroying the tap or the aggregate device, so a
+    /// new helper process joins the route with no gap and no audio leaking to the default output.
+    func updateProcesses(_ processObjectIDs: [AudioObjectID]) throws {
+        guard tapID != kAudioObjectUnknown else {
+            throw CoreAudioError(status: kAudioHardwareBadObjectError, operation: "update tap")
+        }
+        let tap = makeTapDescription(processObjectIDs: processObjectIDs)
+        var address = CoreAudioProperty.address(kAudioTapPropertyDescription)
+        var reference = Unmanaged.passUnretained(tap)
+        try call("set kAudioTapPropertyDescription") {
+            AudioObjectSetPropertyData(
+                tapID, &address, 0, nil, UInt32(MemoryLayout<Unmanaged<CATapDescription>>.size), &reference
+            )
+        }
+        logger.info("\(self.bundleID, privacy: .public): tap now covers \(processObjectIDs.count, privacy: .public) processes")
+    }
+
+    /// The processes the tap currently covers, as the HAL reports them (diagnostics and tests).
+    func tappedProcesses() -> [AudioObjectID]? {
+        guard tapID != kAudioObjectUnknown else { return nil }
+        var address = CoreAudioProperty.address(kAudioTapPropertyDescription)
+        var size = UInt32(MemoryLayout<Unmanaged<CATapDescription>>.size)
+        var reference: Unmanaged<CATapDescription>?
+        let status = AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &reference)
+        guard status == noErr, let tap = reference?.takeRetainedValue() else { return nil }
+        return tap.processes
+    }
+
+    /// True while the aggregate device exists and its IO is running.
+    var isHealthy: Bool {
+        guard aggregateID != kAudioObjectUnknown else { return false }
+        do {
+            let alive = try CoreAudioProperty.value(aggregateID, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0))
+            let running = try CoreAudioProperty.value(aggregateID, kAudioDevicePropertyDeviceIsRunningSomewhere, initial: UInt32(0))
+            return alive != 0 && running != 0
+        } catch {
+            logger.error("\(self.bundleID, privacy: .public): health check: \(error, privacy: .public)")
+            return false
+        }
+    }
+
+    /// Reports the route as interrupted when the aggregate dies or its IO stops (e.g. the HAL
+    /// stopped it after sleep or a device reset). A stop is checked again after a short delay, so a
+    /// brief restart of the IO (format change) does not tear the route down.
+    private func observeHealth() {
+        guard onInterrupted != nil else { return }
+        healthObservations = [kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceIsRunningSomewhere]
+            .compactMap { selector in
+                CoreAudioProperty.listen(aggregateID, selector) { [weak self] in
+                    self?.scheduleHealthCheck()
+                }
+            }
+    }
+
+    private func scheduleHealthCheck() {
+        guard pendingHealthCheck == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingHealthCheck = nil
+                guard self.aggregateID != kAudioObjectUnknown, !self.isHealthy else { return }
+                self.logger.error("\(self.bundleID, privacy: .public): aggregate IO stopped; reporting interruption")
+                self.onInterrupted?()
+            }
+        }
+        pendingHealthCheck = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
     /// Core Audio calls that failed during the last `stop()`, for diagnostics.
@@ -79,6 +185,10 @@ final class ProcessRouter: ActiveAudioRoute {
     /// Safe to call more than once.
     func stop() {
         teardownErrors = []
+        pendingHealthCheck?.cancel()
+        pendingHealthCheck = nil
+        healthObservations.forEach { $0.invalidate() }
+        healthObservations = []
         if let ioProcID {
             record("AudioDeviceStop") { AudioDeviceStop(aggregateID, ioProcID) }
             record("AudioDeviceDestroyIOProcID") { AudioDeviceDestroyIOProcID(aggregateID, ioProcID) }
@@ -99,7 +209,7 @@ final class ProcessRouter: ActiveAudioRoute {
         guard status != noErr else { return }
         let error = CoreAudioError(status: status, operation: operation)
         teardownErrors.append(error)
-        logger.error("\(self.bundleID): \(error)")
+        logger.error("\(self.bundleID, privacy: .public): \(error, privacy: .public)")
     }
 
     /// HAL calls run on the main actor; log any that stall so hangs can be traced.
@@ -108,19 +218,23 @@ final class ProcessRouter: ActiveAudioRoute {
         let status = body()
         let elapsed = ContinuousClock.now - start
         if elapsed > .milliseconds(200) {
-            logger.warning("\(self.bundleID): \(operation) took \(elapsed) (status \(status))")
+            logger.warning("\(self.bundleID, privacy: .public): \(operation, privacy: .public) took \(elapsed, privacy: .public) (status \(status, privacy: .public))")
         }
         return status
     }
 
-
-
     /// Built outside the main actor on purpose: a closure written inside this @MainActor class
     /// would be main-actor isolated, and Swift 6 traps when the HAL calls it on its IO thread.
-    nonisolated static func makeIOBlock(skipInputBuffers: Int, meter: PeakMeter) -> AudioDeviceIOBlock {
+    ///
+    /// The tap's streams are the last `tapStreamCount` input buffers. Counting from the end works
+    /// whether the HAL passes the disabled device-input buffers (with no data) or leaves them out.
+    nonisolated static func makeIOBlock(tapStreamCount: Int, stereo: StereoPair, meter: PeakMeter?) -> AudioDeviceIOBlock {
         { _, input, _, output, _ in
-            AudioBufferCopy.copy(from: input, to: output, skipInputBuffers: skipInputBuffers)
-            meter.record(AudioBufferCopy.peak(of: output))
+            let skip = max(0, Int(input.pointee.mNumberBuffers) - tapStreamCount)
+            AudioBufferCopy.copy(from: input, to: output, skipInputBuffers: skip, stereo: stereo)
+            if let meter {
+                meter.record(AudioBufferCopy.peak(of: output))
+            }
         }
     }
 
@@ -129,34 +243,99 @@ final class ProcessRouter: ActiveAudioRoute {
         guard status == noErr else { throw CoreAudioError(status: status, operation: operation) }
     }
 
+    /// Tells the HAL this IOProc does not use the output device's own input streams (e.g. a
+    /// headset's microphone), so the aggregate does not open the microphone. Non-fatal on failure.
+    private func disableDeviceInputs(ioProcID: AudioDeviceIOProcID, totalStreams: Int, deviceStreams: Int) -> Bool {
+        let usage = Self.inputStreamUsage(totalStreams: totalStreams, deviceStreams: deviceStreams)
+        let status = Self.withStreamUsage(ioProc: unsafeBitCast(ioProcID, to: UnsafeMutableRawPointer.self), streamIsOn: usage) { data, size in
+            var address = CoreAudioProperty.address(kAudioDevicePropertyIOProcStreamUsage, scope: kAudioObjectPropertyScopeInput)
+            return AudioObjectSetPropertyData(aggregateID, &address, 0, nil, size, data)
+        }
+        if status != noErr {
+            logger.warning("\(self.bundleID, privacy: .public): could not turn off device inputs: \(CoreAudioError.statusCode(status), privacy: .public)")
+        }
+        return status == noErr
+    }
 
-    private static func inputStreamCount(of device: AudioObjectID) -> Int {
-        let streams: [AudioStreamID] = (try? CoreAudioProperty.array(
-            device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput
-        )) ?? []
+    /// On/off per aggregate input stream: the device's own inputs first (off), then the tap's (on).
+    nonisolated static func inputStreamUsage(totalStreams: Int, deviceStreams: Int) -> [Bool] {
+        let off = min(max(deviceStreams, 0), max(totalStreams, 0))
+        return Array(repeating: false, count: off) + Array(repeating: true, count: max(totalStreams, 0) - off)
+    }
+
+    /// Lays out an `AudioHardwareIOProcStreamUsage` (a variable-length C struct) and passes it to `body`.
+    nonisolated static func withStreamUsage<R>(
+        ioProc: UnsafeMutableRawPointer, streamIsOn: [Bool],
+        _ body: (UnsafeMutableRawPointer, UInt32) -> R
+    ) -> R {
+        let flagsOffset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!
+        let size = max(MemoryLayout<AudioHardwareIOProcStreamUsage>.size, flagsOffset + MemoryLayout<UInt32>.stride * streamIsOn.count)
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: MemoryLayout<AudioHardwareIOProcStreamUsage>.alignment)
+        defer { raw.deallocate() }
+        raw.initializeMemory(as: UInt8.self, repeating: 0, count: size)
+        let usage = raw.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self)
+        usage.pointee.mIOProc = ioProc
+        usage.pointee.mNumberStreams = UInt32(streamIsOn.count)
+        let flags = (raw + flagsOffset).assumingMemoryBound(to: UInt32.self)
+        for (index, on) in streamIsOn.enumerated() {
+            flags[index] = on ? 1 : 0
+        }
+        return body(raw, UInt32(flagsOffset + MemoryLayout<UInt32>.stride * streamIsOn.count))
+    }
+
+    private static func streamCount(of device: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+        let streams: [AudioStreamID] = (try? CoreAudioProperty.array(device, kAudioDevicePropertyStreams, scope: scope)) ?? []
         return streams.count
+    }
+
+    /// The device's preferred stereo pair, checked against its output channel count.
+    private static func preferredStereo(of device: AudioObjectID) -> StereoPair {
+        let preferred: [UInt32] = (try? CoreAudioProperty.array(
+            device, kAudioDevicePropertyPreferredChannelsForStereo, scope: kAudioObjectPropertyScopeOutput
+        )) ?? []
+        return StereoPair.preferred(preferred, outputChannelCount: outputChannelCount(of: device))
+    }
+
+    private static func outputChannelCount(of device: AudioObjectID) -> Int {
+        let bytes: [UInt8] = (try? CoreAudioProperty.array(
+            device, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput
+        )) ?? []
+        guard bytes.count >= MemoryLayout<AudioBufferList>.size else { return 0 }
+        return bytes.withUnsafeBytes { raw -> Int in
+            // Copy into aligned storage before reading it as an AudioBufferList.
+            let aligned = UnsafeMutableRawPointer.allocate(byteCount: raw.count, alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { aligned.deallocate() }
+            aligned.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+            let list = UnsafeMutableAudioBufferListPointer(aligned.assumingMemoryBound(to: AudioBufferList.self))
+            let maxBuffers = (raw.count - MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!) / MemoryLayout<AudioBuffer>.stride
+            return list.prefix(maxBuffers).reduce(0) { $0 + Int($1.mNumberChannels) }
+        }
     }
 }
 
-/// Highest absolute sample level seen since the last `reset()`. Written from the IO thread and read
-/// from the main thread without a lock: an aligned Float32 store is atomic on arm64, and a slightly
-/// stale value is fine for a level indicator.
-final class PeakMeter: @unchecked Sendable {
-    private let storage = UnsafeMutablePointer<Float32>.allocate(capacity: 1)
+/// Highest absolute sample level seen since the last `reset()`, written from the real-time IO
+/// thread and read from the main thread. The IO side only ever *tries* the lock, so it never
+/// blocks; a skipped update is harmless for a level indicator.
+final class PeakMeter: Sendable {
+    private let level = OSAllocatedUnfairLock<Float32>(initialState: 0)
 
-    init() { storage.initialize(to: 0) }
-    deinit { storage.deallocate() }
+    init() {}
 
-    var peak: Float32 { storage.pointee }
-    func reset() { storage.pointee = 0 }
-    func record(_ level: Float32) {
-        if level > storage.pointee { storage.pointee = level }
+    var peak: Float32 { level.withLock { $0 } }
+    func reset() { level.withLock { $0 = 0 } }
+    func record(_ value: Float32) {
+        _ = level.withLockIfAvailable { current in
+            if value > current { current = value }
+        }
     }
 }
 
 @MainActor
 struct ProcessRouterFactory: AudioRouteFactory {
-    func startRoute(bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice) throws -> ActiveAudioRoute {
-        try ProcessRouter(bundleID: bundleID, processObjectIDs: processObjectIDs, device: device)
+    func startRoute(
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice,
+        onInterrupted: @escaping @MainActor () -> Void
+    ) throws -> ActiveAudioRoute {
+        try ProcessRouter(bundleID: bundleID, processObjectIDs: processObjectIDs, device: device, onInterrupted: onInterrupted)
     }
 }

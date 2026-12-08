@@ -46,4 +46,22 @@ final class SettingsStoreTests: XCTestCase {
         defaults.set("a string", forKey: "AppRoutingSettings")
         XCTAssertEqual(UserDefaultsSettingsStore(defaults: defaults).load(), AppRoutingSettings())
     }
+
+    func testOldSettingsWithoutDeviceNamesStillLoad() {
+        defaults.set(Data(#"{"routes":{"com.spotify.client":"headphones"}}"#.utf8), forKey: "AppRoutingSettings")
+
+        let loaded = UserDefaultsSettingsStore(defaults: defaults).load()
+
+        XCTAssertEqual(loaded.routes, ["com.spotify.client": "headphones"])
+        XCTAssertEqual(loaded.deviceNames, [:])
+    }
+
+    func testDeviceNamesRoundTripAndArePruned() {
+        var settings = AppRoutingSettings(routes: ["a": "uid1"], deviceNames: ["uid1": "AirPods", "uid2": "Old"])
+        settings.pruneDeviceNames()
+        XCTAssertEqual(settings.deviceNames, ["uid1": "AirPods"])
+
+        UserDefaultsSettingsStore(defaults: defaults).save(settings)
+        XCTAssertEqual(UserDefaultsSettingsStore(defaults: defaults).load(), settings)
+    }
 }

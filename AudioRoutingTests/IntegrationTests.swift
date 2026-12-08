@@ -8,6 +8,7 @@ import XCTest
 @MainActor
 final class IntegrationTests: XCTestCase {
     private var player: Process?
+    private var extraPlayers: [Process] = []
     private var router: ProcessRouter?
     private var toneURL: URL?
 
@@ -19,6 +20,11 @@ final class IntegrationTests: XCTestCase {
             player.waitUntilExit()
         }
         player = nil
+        for extra in extraPlayers where extra.isRunning {
+            extra.terminate()
+            extra.waitUntilExit()
+        }
+        extraPlayers = []
         if let toneURL { try? FileManager.default.removeItem(at: toneURL) }
     }
 
@@ -69,7 +75,7 @@ final class IntegrationTests: XCTestCase {
 
         let process = try await startAfplay(system: system)
 
-        let router = try ProcessRouter(bundleID: "afplay", processObjectIDs: [process.objectID], device: device)
+        let router = try ProcessRouter(bundleID: "afplay", processObjectIDs: [process.objectID], device: device, metering: true)
         self.router = router
         XCTAssertNotEqual(router.tapID, AudioObjectID(kAudioObjectUnknown))
         XCTAssertNotEqual(router.aggregateID, AudioObjectID(kAudioObjectUnknown))
@@ -78,11 +84,11 @@ final class IntegrationTests: XCTestCase {
 
         try await Task.sleep(for: .milliseconds(500))
         let running: UInt32 = try CoreAudioProperty.value(
-            router.aggregateID, kAudioDevicePropertyDeviceIsRunningSomewhere, initial: 0
+            router.aggregateID, kAudioDevicePropertyDeviceIsRunningSomewhere, initial: UInt32(0)
         )
         XCTAssertEqual(running, 1, "aggregate device IO should be running")
-        let gotSignal = await AudioDiagnostics.waitUntil(seconds: 3) { router.meter.peak > 0.0005 }
-        XCTAssertTrue(gotSignal, "tapped audio should reach the device (peak \(router.meter.peak))")
+        let gotSignal = await AudioDiagnostics.waitUntil(seconds: 3) { (router.meter?.peak ?? 0) > 0.0005 }
+        XCTAssertTrue(gotSignal, "tapped audio should reach the device (peak \(router.meter?.peak ?? 0))")
 
         router.stop()
         router.stop() // second stop is a no-op
@@ -114,7 +120,77 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(cleanedUp, "tap or aggregate leaked: \(AudioDiagnostics.counts()) vs \(baselineTaps)/\(baselineAggregates)")
     }
 
+    func testUpdatingTappedProcessesKeepsTapAndAggregateRunning() async throws {
+        guard TCCAudioCapturePermission().status == .authorized else {
+            throw XCTSkip("「システム音声の録音」が許可されていないためスキップ")
+        }
+        let system = CoreAudioSystem()
+        guard let defaultUID = system.defaultOutputDeviceUID(),
+              let device = system.outputDevices().first(where: { $0.uid == defaultUID })
+        else { throw XCTSkip("出力デバイスがないためスキップ") }
+        let baseline = AudioDiagnostics.counts()
+
+        let first = try await startAfplay(system: system)
+        let router = try ProcessRouter(bundleID: "afplay", processObjectIDs: [first.objectID], device: device, metering: true)
+        self.router = router
+        let second = try await startExtraAfplay(system: system)
+        let tapID = router.tapID
+        let aggregateID = router.aggregateID
+
+        try router.updateProcesses([first.objectID, second.objectID].sorted())
+
+        XCTAssertEqual(router.tapID, tapID)
+        XCTAssertEqual(router.aggregateID, aggregateID)
+        XCTAssertEqual(router.tappedProcesses()?.sorted(), [first.objectID, second.objectID].sorted())
+        XCTAssertEqual(AudioDiagnostics.counts().taps, baseline.taps + 1, "no second tap")
+        let healthy = await AudioDiagnostics.waitUntil(seconds: 2) { router.isHealthy }
+        XCTAssertTrue(healthy, "aggregate IO keeps running across the update")
+
+        router.meter?.reset()
+        player?.terminate()
+        player?.waitUntilExit()
+        let gotSignal = await AudioDiagnostics.waitUntil(seconds: 3) { (router.meter?.peak ?? 0) > 0.0005 }
+        XCTAssertTrue(gotSignal, "the process added by the update is heard")
+    }
+
+    func testRoutesToANonDefaultDevice() async throws {
+        guard TCCAudioCapturePermission().status == .authorized else {
+            throw XCTSkip("「システム音声の録音」が許可されていないためスキップ")
+        }
+        let system = CoreAudioSystem()
+        let defaultUID = system.defaultOutputDeviceUID()
+        guard let device = system.outputDevices().first(where: { $0.uid != defaultUID }) else {
+            throw XCTSkip("既定以外の出力デバイスがないためスキップ")
+        }
+        let baseline = AudioDiagnostics.counts()
+        let process = try await startAfplay(system: system)
+
+        let router = try ProcessRouter(bundleID: "afplay", processObjectIDs: [process.objectID], device: device, metering: true)
+        self.router = router
+        let gotSignal = await AudioDiagnostics.waitUntil(seconds: 3) { (router.meter?.peak ?? 0) > 0.0005 }
+        XCTAssertTrue(gotSignal, "audio should reach \(device.name) (peak \(router.meter?.peak ?? 0))")
+        XCTAssertTrue(router.isHealthy)
+
+        router.stop()
+        XCTAssertEqual(router.teardownErrors.map(\.description), [])
+        let cleanedUp = await AudioDiagnostics.waitUntil(seconds: 3) { AudioDiagnostics.counts() == baseline }
+        XCTAssertTrue(cleanedUp)
+    }
+
     // MARK: Helpers
+
+    private func startExtraAfplay(system: CoreAudioSystem) async throws -> AudioProcess {
+        guard let toneURL else { throw XCTSkip("no tone") }
+        let extra = try AudioDiagnostics.startAfplay(toneURL)
+        extraPlayers.append(extra)
+        for _ in 0..<50 {
+            if let process = system.audioProcesses().first(where: { $0.pid == extra.processIdentifier }) {
+                return process
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw XCTSkip("2つ目の afplay の音声プロセスが見つからないためスキップ")
+    }
 
     /// Polls for up to 5 s, letting the main queue run Core Audio listener callbacks in between.
     private func waitUntil(_ what: String, _ condition: () -> Bool) async throws {

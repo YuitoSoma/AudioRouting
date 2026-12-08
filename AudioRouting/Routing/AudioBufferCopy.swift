@@ -1,18 +1,40 @@
 import CoreAudio
 
+/// The output channels (0-based, counted across all output buffers) that carry stereo audio.
+struct StereoPair: Equatable, Sendable {
+    let left: Int
+    let right: Int
+
+    static let first = StereoPair(left: 0, right: 1)
+
+    /// From `kAudioDevicePropertyPreferredChannelsForStereo` (1-based channel numbers). Falls back
+    /// to the first two channels when the device reports nothing usable.
+    static func preferred(_ channels: [UInt32], outputChannelCount: Int) -> StereoPair {
+        guard channels.count >= 2 else { return .first }
+        let left = Int(channels[0]) - 1
+        let right = Int(channels[1]) - 1
+        let valid = 0..<max(outputChannelCount, 0)
+        guard valid.contains(left), valid.contains(right) else { return .first }
+        return StereoPair(left: left, right: right)
+    }
+}
+
 /// The IOProc's audio copy, kept as a pure function over buffer lists so it can be unit-tested.
 ///
 /// Both sides are Float32 (the aggregate device's canonical format), each buffer interleaved with
-/// `mNumberChannels` channels. Channels are numbered across all buffers in order. Input channel n
-/// goes to output channel n; a mono input is copied to the first two output channels. Output
-/// channels with no input are zeroed. Real-time safe: no allocation, no locks.
+/// `mNumberChannels` channels. Channels are numbered across all buffers in order. The tap's
+/// stereo mixdown (input channels 0 and 1) goes to the device's preferred stereo pair; a mono
+/// input goes to both channels of the pair. Every other output channel is zeroed.
+/// Real-time safe: no allocation, no locks.
 enum AudioBufferCopy {
     /// - Parameter skipInputBuffers: leading input buffers to ignore (the output device's own
     ///   input streams, which the aggregate lists before the tap's).
+    /// - Parameter stereo: the output channels for left and right.
     static func copy(
         from input: UnsafePointer<AudioBufferList>,
         to output: UnsafeMutablePointer<AudioBufferList>,
-        skipInputBuffers: Int = 0
+        skipInputBuffers: Int = 0,
+        stereo: StereoPair = .first
     ) {
         let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outputs = UnsafeMutableAudioBufferListPointer(output)
@@ -35,7 +57,10 @@ enum AudioBufferCopy {
             }
             let frames = Int(buffer.mDataByteSize) / (MemoryLayout<Float32>.size * channels)
             for c in 0..<channels {
-                let sourceChannel = inputChannelCount == 1 ? (outputChannel + c < 2 ? 0 : -1) : outputChannel + c
+                let channel = outputChannel + c
+                let sourceChannel = channel == stereo.left ? 0
+                    : channel == stereo.right ? (inputChannelCount > 1 ? 1 : 0)
+                    : -1
                 if sourceChannel >= 0, sourceChannel < inputChannelCount {
                     copyChannel(inputs, skipping: skipInputBuffers, channel: sourceChannel,
                                 to: data, channel: c, of: channels, frames: frames)

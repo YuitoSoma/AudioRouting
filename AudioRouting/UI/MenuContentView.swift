@@ -27,6 +27,8 @@ struct MenuContentView: View {
 
         Divider()
 
+        savedSettingsMenu
+
         loginItemSection
 
         Divider()
@@ -42,6 +44,11 @@ struct MenuContentView: View {
         router.processMonitor.apps.filter { $0.isPlaying || router.selectedDeviceUID(for: $0.bundleID) != nil }
     }
 
+    /// Device menu labels, with same-named devices told apart.
+    private var deviceLabels: [String: String] {
+        AudioOutputDevice.displayNames(router.deviceMonitor.devices)
+    }
+
     @ViewBuilder
     private var permissionSection: some View {
         Text("アプリ別の出力切り替えには「システム音声の録音」の許可が必要です")
@@ -52,6 +59,27 @@ struct MenuContentView: View {
         } else {
             Button("アクセスを許可…") {
                 router.requestPermission()
+            }
+        }
+    }
+
+    /// Every saved route, including apps that are not running, with a way to delete each.
+    @ViewBuilder
+    private var savedSettingsMenu: some View {
+        let saved = SavedRouteList.entries(
+            settings: router.settings, appName: { Self.appName(bundleID: $0) }, deviceName: { router.deviceName(uid: $0) }
+        )
+        Menu("保存済みの設定（\(saved.count)）") {
+            if saved.isEmpty {
+                Text("保存済みの設定はありません")
+            } else {
+                ForEach(saved) { entry in
+                    Menu("\(entry.appName) → \(entry.deviceName)") {
+                        Button("この設定を削除（既定の出力に戻す）") {
+                            router.revertToDefault(app: entry.bundleID)
+                        }
+                    }
+                }
             }
         }
     }
@@ -77,19 +105,20 @@ struct MenuContentView: View {
             get: { router.selectedDeviceUID(for: app.bundleID) },
             set: { router.setOutput(app: app.bundleID, deviceUID: $0) }
         )
+        let labels = deviceLabels
         return Menu(menuTitle(app)) {
-            if case .failed(_, let message) = router.status(for: app.bundleID) {
-                Text("切り替えに失敗しました: \(message)")
-                Text("出力先をもう一度選ぶと再試行します")
+            if let failure = router.failure(for: app.bundleID) {
+                Text("切り替えに失敗しました: \(failure.message)")
+                Text(failure.willRetry ? "しばらくして自動で再試行します" : "出力先をもう一度選ぶと再試行します")
                 Divider()
             }
             Picker("出力先", selection: selection) {
                 Text("既定の出力").tag(String?.none)
                 ForEach(router.deviceMonitor.devices) { device in
-                    Text(device.name).tag(String?.some(device.uid))
+                    Text(labels[device.uid] ?? device.name).tag(String?.some(device.uid))
                 }
                 if let uid = selection.wrappedValue, router.deviceMonitor.device(uid: uid) == nil {
-                    Text("\(uid)（未接続）").tag(String?.some(uid))
+                    Text("\(router.deviceName(uid: uid))（未接続）").tag(String?.some(uid))
                 }
             }
             .pickerStyle(.inline)
@@ -102,17 +131,51 @@ struct MenuContentView: View {
         case .systemDefault:
             return app.name
         case .routed(let uid):
-            return "\(app.name) → \(deviceName(uid))"
+            return "\(app.name) → \(deviceLabel(uid))"
         case .deviceMissing(let uid):
-            return "\(app.name) → \(deviceName(uid))（未接続・既定の出力で再生中）"
+            return "\(app.name) → \(deviceLabel(uid))（未接続・既定の出力で再生中）"
         case .failed(let uid, _):
-            return "\(app.name) → \(deviceName(uid))（切り替えに失敗）"
+            let retrying = router.failure(for: app.bundleID)?.willRetry == true
+            return "\(app.name) → \(deviceLabel(uid))（\(retrying ? "切り替えに失敗・再試行待ち" : "切り替えに失敗")）"
         case .needsPermission(let uid):
-            return "\(app.name) → \(deviceName(uid))（許可待ち）"
+            return "\(app.name) → \(deviceLabel(uid))（許可待ち）"
         }
     }
 
-    private func deviceName(_ uid: String) -> String {
-        router.deviceMonitor.device(uid: uid)?.name ?? uid
+    private func deviceLabel(_ uid: String) -> String {
+        deviceLabels[uid] ?? router.deviceName(uid: uid)
+    }
+
+    /// The app's display name from its bundle, for apps that may not be running.
+    private static func appName(bundleID: String) -> String {
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
+           let name = running.localizedName {
+            return name
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return bundleID
+    }
+}
+
+/// The "saved settings" submenu's rows, sorted by app name.
+enum SavedRouteList {
+    struct Entry: Identifiable, Equatable {
+        let bundleID: String
+        let appName: String
+        let deviceName: String
+        var id: String { bundleID }
+    }
+
+    @MainActor
+    static func entries(
+        settings: AppRoutingSettings,
+        appName: (String) -> String,
+        deviceName: (String) -> String
+    ) -> [Entry] {
+        settings.routes
+            .map { Entry(bundleID: $0.key, appName: appName($0.key), deviceName: deviceName($0.value)) }
+            .sorted { $0.appName.localizedStandardCompare($1.appName) == .orderedAscending }
     }
 }

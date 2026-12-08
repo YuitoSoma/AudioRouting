@@ -1,11 +1,44 @@
 import CoreAudio
 import Foundation
+import os
 
 struct CoreAudioError: Error, CustomStringConvertible {
     let status: OSStatus
     let operation: String
 
-    var description: String { "\(operation) failed (OSStatus \(status))" }
+    /// For logs: "AudioDeviceStart failed (OSStatus 560947818 '!hog')".
+    var description: String { "\(operation) failed (\(Self.statusCode(status)))" }
+
+    /// For the menu: a short Japanese explanation, with the code for anything unrecognised.
+    var userMessage: String {
+        if let explanation = Self.explanation(status) {
+            return "\(explanation)（\(Self.statusCode(status))）"
+        }
+        return "Core Audio のエラー（\(operation): \(Self.statusCode(status))）"
+    }
+
+    /// "OSStatus 560947818 '!hog'", or just the number when it is not a four-character code.
+    static func statusCode(_ status: OSStatus) -> String {
+        let code = CoreAudioProperty.fourCC(UInt32(bitPattern: status))
+        return code == String(UInt32(bitPattern: status)) ? "OSStatus \(status)" : "OSStatus \(status) '\(code)'"
+    }
+
+    static func explanation(_ status: OSStatus) -> String? {
+        switch status {
+        case kAudioHardwareNotRunningError: "Core Audio が動いていません"
+        case kAudioHardwareUnspecifiedError: "Core Audio で原因不明のエラーが起きました"
+        case kAudioHardwareUnknownPropertyError: "このデバイスが対応していない操作です"
+        case kAudioHardwareBadPropertySizeError: "Core Audio に渡したデータの大きさが不正です"
+        case kAudioHardwareIllegalOperationError: "いまは実行できない操作です"
+        case kAudioHardwareBadObjectError, kAudioHardwareBadDeviceError: "デバイスが見つかりません（外れた可能性があります）"
+        case kAudioHardwareBadStreamError: "デバイスのストリームが見つかりません"
+        case kAudioHardwareUnsupportedOperationError: "このデバイスでは使えない操作です"
+        case kAudioDeviceUnsupportedFormatError: "デバイスが対応していない形式です"
+        case kAudioDevicePermissionsError: "他のアプリがデバイスを独占しています"
+        case kAudioHardwareNotReadyError: "デバイスの準備ができていません"
+        default: nil
+        }
+    }
 }
 
 /// Thin typed wrappers over AudioObjectGetPropertyData and friends.
@@ -67,7 +100,9 @@ enum CoreAudioProperty {
         return ref?.takeRetainedValue() as String? ?? ""
     }
 
-    /// Registers a listener block on the main queue. Returns nil if Core Audio refuses it.
+    private static let logger = Logger(subsystem: "local.audiorouting", category: "CoreAudioProperty")
+
+    /// Registers a listener block on the main queue. Returns nil (and logs why) if Core Audio refuses it.
     static func listen(
         _ object: AudioObjectID,
         _ selector: AudioObjectPropertySelector,
@@ -79,7 +114,10 @@ enum CoreAudioProperty {
             MainActor.assumeIsolated { handler() }
         }
         let status = AudioObjectAddPropertyListenerBlock(object, &addr, DispatchQueue.main, block)
-        guard status == noErr else { return nil }
+        guard status == noErr else {
+            logger.error("listen \(fourCC(selector), privacy: .public) on object \(object, privacy: .public): \(CoreAudioError.statusCode(status), privacy: .public)")
+            return nil
+        }
         return AudioObservation {
             var addr = addr
             AudioObjectRemovePropertyListenerBlock(object, &addr, DispatchQueue.main, block)

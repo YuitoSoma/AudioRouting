@@ -118,6 +118,68 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(output.sample(buffer: 0, frame: 1, channel: 1), 0)
     }
 
+    func testStereoGoesToPreferredChannelPair() {
+        let input = Buffers(channelsPerBuffer: [2], frames: 2) { _, _, channel in Float32(channel + 1) }
+        let output = Buffers(channelsPerBuffer: [4], frames: 2) { _, _, _ in 99 }
+
+        AudioBufferCopy.copy(from: input.list.unsafePointer, to: output.list.unsafeMutablePointer,
+                             stereo: StereoPair(left: 2, right: 3))
+
+        for frame in 0..<2 {
+            XCTAssertEqual((0..<4).map { output.sample(buffer: 0, frame: frame, channel: $0) }, [0, 0, 1, 2])
+        }
+    }
+
+    func testStereoPairAcrossNonInterleavedBuffersAndMono() {
+        let input = Buffers(channelsPerBuffer: [1], frames: 1) { _, _, _ in 7 }
+        let output = Buffers(channelsPerBuffer: [1, 1, 1], frames: 1)
+
+        AudioBufferCopy.copy(from: input.list.unsafePointer, to: output.list.unsafeMutablePointer,
+                             stereo: StereoPair(left: 1, right: 2))
+
+        XCTAssertEqual((0..<3).map { output.sample(buffer: $0, frame: 0, channel: 0) }, [0, 7, 7])
+    }
+
+    func testPreferredStereoPairIsValidatedAgainstChannelCount() {
+        XCTAssertEqual(StereoPair.preferred([3, 4], outputChannelCount: 8), StereoPair(left: 2, right: 3))
+        XCTAssertEqual(StereoPair.preferred([1, 2], outputChannelCount: 2), .first)
+        XCTAssertEqual(StereoPair.preferred([3, 4], outputChannelCount: 2), .first, "out of range")
+        XCTAssertEqual(StereoPair.preferred([0, 1], outputChannelCount: 2), .first, "channel numbers are 1-based")
+        XCTAssertEqual(StereoPair.preferred([], outputChannelCount: 2), .first)
+    }
+
+    func testDeviceInputStreamsAreSwitchedOffForTheIOProc() {
+        XCTAssertEqual(ProcessRouter.inputStreamUsage(totalStreams: 3, deviceStreams: 2), [false, false, true])
+        XCTAssertEqual(ProcessRouter.inputStreamUsage(totalStreams: 1, deviceStreams: 0), [true])
+        XCTAssertEqual(ProcessRouter.inputStreamUsage(totalStreams: 1, deviceStreams: 5), [false])
+    }
+
+    func testStreamUsageStructLayout() {
+        let proc = UnsafeMutableRawPointer(bitPattern: 0x1234)!
+        ProcessRouter.withStreamUsage(ioProc: proc, streamIsOn: [false, true, true]) { data, size in
+            let usage = data.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self).pointee
+            XCTAssertEqual(usage.mIOProc, proc)
+            XCTAssertEqual(usage.mNumberStreams, 3)
+            let offset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!
+            let flags = (data + offset).assumingMemoryBound(to: UInt32.self)
+            XCTAssertEqual([flags[0], flags[1], flags[2]], [0, 1, 1])
+            XCTAssertEqual(Int(size), offset + 12)
+        }
+    }
+
+    func testIOBlockSkipsDeviceInputBuffersCountingFromTheEnd() {
+        // Device mic buffer first (with or without data), then the tap.
+        let withMic = Buffers(channelsPerBuffer: [1, 2], frames: 1) { buffer, _, channel in buffer == 0 ? -9 : Float32(channel + 1) }
+        let tapOnly = Buffers(channelsPerBuffer: [2], frames: 1) { _, _, channel in Float32(channel + 1) }
+        let block = ProcessRouter.makeIOBlock(tapStreamCount: 1, stereo: .first, meter: nil)
+        var time = AudioTimeStamp()
+        for input in [withMic, tapOnly] {
+            let output = Buffers(channelsPerBuffer: [2], frames: 1)
+            block(&time, input.list.unsafePointer, &time, output.list.unsafeMutablePointer, &time)
+            XCTAssertEqual([output.sample(buffer: 0, frame: 0, channel: 0), output.sample(buffer: 0, frame: 0, channel: 1)], [1, 2])
+        }
+    }
+
     func testPeakIsHighestAbsoluteSampleAcrossBuffers() {
         let output = Buffers(channelsPerBuffer: [1, 2], frames: 3) { buffer, frame, channel in
             buffer == 1 && frame == 2 && channel == 1 ? -0.75 : 0.25
@@ -136,7 +198,7 @@ final class RenderTests: XCTestCase {
 final class OffMainThreadCallbackTests: XCTestCase {
     func testIOBlockRunsOnAnIOThread() {
         let meter = PeakMeter()
-        nonisolated(unsafe) let block = ProcessRouter.makeIOBlock(skipInputBuffers: 0, meter: meter)
+        nonisolated(unsafe) let block = ProcessRouter.makeIOBlock(tapStreamCount: 1, stereo: .first, meter: meter)
         let done = expectation(description: "io block ran")
 
         DispatchQueue(label: "test.io").async {
@@ -156,6 +218,16 @@ final class OffMainThreadCallbackTests: XCTestCase {
 
         wait(for: [done], timeout: 5)
         XCTAssertEqual(meter.peak, 0.5)
+    }
+
+    func testPeakMeterRecordsFromManyThreads() {
+        let meter = PeakMeter()
+        DispatchQueue.concurrentPerform(iterations: 1000) { index in
+            meter.record(Float32(index) / 1000)
+        }
+        XCTAssertGreaterThan(meter.peak, 0.9, "try-lock may skip a few updates, but not most")
+        meter.reset()
+        XCTAssertEqual(meter.peak, 0)
     }
 
     func testPermissionCallbackHopsToMain() {

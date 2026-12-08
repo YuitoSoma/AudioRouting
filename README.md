@@ -15,10 +15,16 @@
 
 - 一覧に出るのは、いま音を出しているアプリと、出力先を保存済みで起動中のアプリです。
 - ブラウザなどのヘルパープロセス（Safari の `com.apple.WebKit.GPU`、Chrome Helper など）は親アプリにまとめて扱います。
-- 出力先のデバイスが外れると既定の出力に戻り、再接続すると保存した設定どおりに戻ります。
+- 出力先のデバイスが外れると既定の出力に戻り、再接続すると保存した設定どおりに戻ります。未接続のデバイスは最後に見た名前で表示します。
+- ヘルパープロセスが増減しても Tap を作り直さず、対象プロセスだけ更新します（音切れ・元スピーカーへの音漏れを防ぐ）。出力先を変えるときは新しいルートを作ってから古いルートを止めます。
+- ルートの開始に失敗したときは 2・5・15・30 秒後に自動で再試行し、それでも駄目なら出力先を選び直すまで待ちます。
+- 動作中のルートの IO が止まったら作り直します。スリープ復帰後はすべてのルートを作り直します。
+- 出力デバイスの推奨ステレオチャンネル（Audio MIDI 設定の「スピーカーを構成」）に書き込みます。
+- 「保存済みの設定」サブメニューで、起動していないアプリの設定も確認・削除できます。
+- メニューバーのアイコン: 通常はスピーカー、振り分け中は塗りつぶし、失敗や許可不足があると警告マークになります。
 - 選んだデバイスがシステムの既定出力と同じときは、Tap を作りません（そのまま既定出力で鳴ります）。
 - 「ログイン時に起動」はメニューで切り替えます（初期値はオフ）。
-- 設定は UserDefaults の `AppRoutingSettings` に保存されます（バンドルID → デバイスUID）。
+- 設定は UserDefaults の `AppRoutingSettings` に JSON で保存されます（`routes`: バンドルID → デバイスUID、`deviceNames`: デバイスUID → 名前。`deviceNames` のない古い設定もそのまま読めます）。
 
 ## リモート操作（MacRemoteViewer などから）
 
@@ -37,14 +43,22 @@
 
 ## ビルドとインストール
 
-必要なもの: Xcode、XcodeGen（`tools/xcodegen/` に置く。`.gitignore` 済み）、署名用の証明書（下記）
+必要なもの: Xcode（Swift 6）、XcodeGen 2.46 以上、署名用の証明書（下記）
+
+XcodeGen は次のどちらかで用意します（`scripts/xcodegen.sh` は `tools/xcodegen/` → PATH の順に探します）。
+
+- [XcodeGen のリリース](https://github.com/yonaskolb/XcodeGen/releases) から `xcodegen.zip`（2.46.0 で確認）を落として展開し、
+  `tools/xcodegen/bin/xcodegen` になるように置く（`tools/` は `.gitignore` 済み）
+- または `brew install xcodegen`
 
 ```bash
 scripts/build-app.sh            # Release ビルド → /Applications/AudioRouting.app に入れ替え
 scripts/build-app.sh ~/Applications   # 入れる場所を変える場合
 ```
 
-`project.yml` が正で、`AudioRouting.xcodeproj` は生成物です（`tools/xcodegen/bin/xcodegen generate`）。
+ビルドしたアプリは一度インストール先の一時名にコピーし、署名を確認してから、起動中のアプリを終了して入れ替えます。
+
+`project.yml` が正で、`AudioRouting.xcodeproj` は生成物です（`scripts/xcodegen.sh generate`）。
 
 ### 署名
 
@@ -59,13 +73,25 @@ security find-identity -v -p codesigning
 ## テスト
 
 ```bash
+scripts/test.sh
+```
+
+`scripts/test.sh` はプロジェクトを生成（`xcodegen generate`）してから次を実行します。`xcodebuild` を直接使う場合も、
+`project.yml` やファイル構成を変えたあとは先に `scripts/xcodegen.sh generate` が必要です。
+
+```bash
 xcodebuild test -project AudioRouting.xcodeproj -scheme AudioRouting -destination 'platform=macOS,arch=arm64' -derivedDataPath build
 ```
+
+単体テストだけなら `scripts/test.sh -skip-testing:AudioRoutingTests/IntegrationTests`。
+GitHub Actions（`.github/workflows/test.yml`）は macOS ランナーでこの単体テストを ad-hoc 署名で実行します。
+テストホストとして起動したアプリは、保存済みの設定でルートを作ったり監視を始めたりしません（セルフテスト時も同じ）。
 
 同じフォルダで複数の xcodebuild を同時に走らせないでください（`build/` と Tap の数が衝突します）。
 
 - 単体テスト: Core Audio を `AudioSystem` プロトコルの裏に隠し、モックで RoutingManager・設定保存・デバイス切断/再接続・アプリ終了・権限・IOProc のバッファコピーなどを検証
-- 結合テスト（`IntegrationTests`）: 実 Core Audio で `afplay` の音を Tap → Aggregate → 出力へ流し、音が届くことと Tap/Aggregate が残らないことを確認。権限や出力デバイスがない環境では `XCTSkip`
+- 結合テスト（`IntegrationTests`）: 実 Core Audio で `afplay` の音を Tap → Aggregate → 出力へ流し、音が届くことと Tap/Aggregate が残らないこと、
+  Tap の対象プロセスをその場で更新しても IO が止まらないこと、既定以外の出力デバイスへのルートを確認。権限や出力デバイスがない環境では `XCTSkip`
 
 ### セルフテスト（インストール済みアプリで実行）
 
@@ -74,13 +100,15 @@ open -W -n -a /Applications/AudioRouting.app --args --self-test /tmp/audioroutin
 cat /tmp/audiorouting-self-test.txt
 ```
 
-インストール済みアプリ自身の許可で、`afplay` の検出、ルーティング、音が届くこと、後始末を確認します。
+インストール済みアプリ自身の許可で、`afplay` の検出、ルーティング、音が届くこと、Tap のその場更新、後始末を確認します。
 既定以外の出力デバイスがつながっていれば、そのデバイスへのルーティングも確認します。
 
 ## 既知の制約
 
 - 権限の確認・要求に非公開 API（TCC の `TCCAccessPreflight` / `TCCAccessRequest`）、ヘルパーの親アプリ判定に
   `responsibility_get_pid_responsible_for_pid` を使っています。自分の Mac で使う前提で、App Store には出せません。
+- 出力デバイス側の入力（ヘッドセットのマイクなど）は IOProc で使わない設定にしていますが、Bluetooth ヘッドセットでの通話モード切り替えへの効果は実機で未確認です。
+- ログは `log stream --predicate 'subsystem == "local.audiorouting"'` で見られます。
 - 1つのアプリは1つの出力デバイスにのみ流せます。アプリごとの音量・ミュート、入力（マイク）のルーティングはありません。
 - バンドルIDのないコマンドラインツール（`afplay` など）はメニューに出ません。
 - 停止直後は Core Audio の一覧に Tap/Aggregate が少し残って見えます（削除自体は成功しており、すぐ消えます）。

@@ -8,6 +8,26 @@ struct AudioOutputDevice: Identifiable, Hashable, Sendable {
     let name: String
 
     var id: String { uid }
+
+    /// Menu labels: the device name, plus the end of its UID when several devices share a name.
+    static func displayNames(_ devices: [AudioOutputDevice]) -> [String: String] {
+        let counts = Dictionary(grouping: devices, by: \.name).mapValues(\.count)
+        var result: [String: String] = [:]
+        for device in devices {
+            if counts[device.name, default: 0] > 1 {
+                result[device.uid] = "\(device.name)（\(shortUID(device.uid))）"
+            } else {
+                result[device.uid] = device.name
+            }
+        }
+        return result
+    }
+
+    /// Last 8 characters of the UID, ignoring a trailing ":output"/":input" style suffix.
+    static func shortUID(_ uid: String) -> String {
+        let core = uid.split(separator: ":").first.map(String.init) ?? uid
+        return core.count > 8 ? "…" + String(core.suffix(8)) : core
+    }
 }
 
 /// One Core Audio process object (a process that has an audio client).
