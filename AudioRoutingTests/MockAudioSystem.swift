@@ -124,12 +124,12 @@ final class MockRouteFactory: AudioRouteFactory {
     var runningVolume: [Route] { started.filter { !$0.isStopped && $0.bundleID == SoftwareVolume.routeName } }
 
     func startRoute(
-        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice,
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute {
         startAttempts += 1
         if failingDeviceUIDs.contains(device.uid) { throw Failure() }
-        let route = Route(bundleID: bundleID, deviceUID: device.uid, processObjectIDs: processObjectIDs,
+        let route = Route(bundleID: bundleID, deviceUID: device.uid, processObjectIDs: processObjectIDs, gain: gain,
                           interrupt: onInterrupted, log: { [weak self] in self?.events.append($0) })
         route.failUpdate = failUpdates
         events.append("start \(bundleID) \(device.uid)")

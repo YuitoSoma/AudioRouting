@@ -114,6 +114,33 @@ final class SoftwareVolumeTests: XCTestCase {
         XCTAssertEqual(factory.runningVolume.count, 1)
     }
 
+    func testRoutedAppsGetTheSameVolume() throws {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+
+        manager.setOutput(app: "com.spotify.client", deviceUID: "speakers")
+        let appRoute = try XCTUnwrap(factory.running.first)
+        XCTAssertEqual(appRoute.gain, 0.25, accuracy: 0.0001, "starts at the current volume")
+
+        manager.setSoftwareVolume(20)
+        XCTAssertEqual(appRoute.gain, 0.04, accuracy: 0.0001)
+        manager.setSoftwareVolume(muted: true)
+        XCTAssertEqual(appRoute.gain, 0)
+        manager.setSoftwareVolume(100)
+        manager.setSoftwareVolume(muted: false)
+        XCTAssertEqual(appRoute.gain, 1)
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+        XCTAssertEqual(factory.running.count, 1, "the app route is kept, not rebuilt")
+    }
+
+    func testRouteStartedAtFullVolumeIsUnchanged() throws {
+        let manager = makeManager()
+
+        manager.setOutput(app: "com.spotify.client", deviceUID: "speakers")
+
+        XCTAssertEqual(try XCTUnwrap(factory.running.first).gain, 1)
+    }
+
     func testDefaultOutputChangeMovesRouteStartingNewFirst() {
         let manager = makeManager()
         manager.setSoftwareVolume(50)
