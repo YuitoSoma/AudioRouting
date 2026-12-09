@@ -5,8 +5,8 @@ import Foundation
 /// AudioRouting taps every other process's audio (the original output muted), scales it and plays
 /// it on the default output. At 100 and not muted no tap exists, so nothing is added to the audio path.
 ///
-/// Apps routed to another device are left out: like the system volume, this one is for the
-/// default output.
+/// Apps routed to another device are left out of this tap (their own route plays them), but their
+/// route applies the same gain, so the volume covers every app wherever it plays.
 enum SoftwareVolume {
     /// Route name in logs and the tap/aggregate names.
     static let routeName = "mac-volume"

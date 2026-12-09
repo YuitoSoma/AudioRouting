@@ -17,8 +17,9 @@ protocol ActiveAudioRoute: AnyObject {
 @MainActor
 protocol AudioRouteFactory {
     /// `onInterrupted` is called if the route's IO stops on its own after it started.
+    /// `gain` is the Mac-wide software volume, which covers routed apps too.
     func startRoute(
-        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice,
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute
 
@@ -265,6 +266,11 @@ final class RoutingManager {
     /// Keeps the software volume route in line with the setting, the default output and the
     /// per-app routes (whose processes it leaves out). A gain change never rebuilds the route.
     private func reconcileVolumeRoute() {
+        // Apps routed to another device (e.g. the Mac's speakers while HDMI is the default) get
+        // the same volume in their own route, so the volume really is Mac-wide.
+        for router in routers.values {
+            router.setGain(currentGain)
+        }
         guard SoftwareVolume.isNeeded(volume: settings.softwareVolume, muted: settings.softwareMuted) else {
             stopVolumeRoute()
             clearVolumeFailure()
@@ -281,7 +287,7 @@ final class RoutingManager {
             softwareVolumeState = .noDevice
             return
         }
-        let gain = SoftwareVolume.gain(volume: settings.softwareVolume, muted: settings.softwareMuted)
+        let gain = currentGain
         let excluded = Array(Set(activeRoutes.values.flatMap(\.processObjectIDs))).sorted()
         if let route = volumeRoute, volumeRouteDeviceUID == uid {
             route.setGain(gain)
@@ -320,6 +326,11 @@ final class RoutingManager {
             stopVolumeRoute()
             recordVolumeFailure(Self.userMessage(error))
         }
+    }
+
+    /// The gain of the Mac-wide software volume (1 at 100 and not muted).
+    private var currentGain: Float32 {
+        SoftwareVolume.gain(volume: settings.softwareVolume, muted: settings.softwareMuted)
     }
 
     private func stopVolumeRoute() {
@@ -449,7 +460,7 @@ final class RoutingManager {
         let token = UUID()
         do {
             let router = try factory.startRoute(
-                bundleID: bundleID, processObjectIDs: route.processObjectIDs, device: device,
+                bundleID: bundleID, processObjectIDs: route.processObjectIDs, device: device, gain: currentGain,
                 onInterrupted: { [weak self] in self?.routeInterrupted(bundleID: bundleID, token: token) }
             )
             routers.removeValue(forKey: bundleID)?.stop()

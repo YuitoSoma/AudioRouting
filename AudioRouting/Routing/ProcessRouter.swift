@@ -432,10 +432,11 @@ final class PeakMeter: Sendable {
 @MainActor
 struct ProcessRouterFactory: AudioRouteFactory {
     func startRoute(
-        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice,
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute {
-        try ProcessRouter(bundleID: bundleID, processObjectIDs: processObjectIDs, device: device, onInterrupted: onInterrupted)
+        try ProcessRouter(bundleID: bundleID, target: .processes(processObjectIDs), device: device,
+                          gain: gain, onInterrupted: onInterrupted)
     }
 
     func startVolumeRoute(
