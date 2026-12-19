@@ -58,8 +58,8 @@ final class MockAudioSystem: AudioSystem {
 }
 
 extension AudioOutputDevice {
-    static func mock(_ id: AudioObjectID, _ uid: String, _ name: String? = nil) -> AudioOutputDevice {
-        AudioOutputDevice(objectID: id, uid: uid, name: name ?? uid)
+    static func mock(_ id: AudioObjectID, _ uid: String, _ name: String? = nil, hasVolumeControl: Bool = true) -> AudioOutputDevice {
+        AudioOutputDevice(objectID: id, uid: uid, name: name ?? uid, hasVolumeControl: hasVolumeControl)
     }
 }
 

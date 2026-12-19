@@ -6,6 +6,8 @@ struct AudioOutputDevice: Identifiable, Hashable, Sendable {
     let objectID: AudioObjectID
     let uid: String
     let name: String
+    /// False for outputs whose volume macOS cannot change (HDMI, DisplayPort).
+    var hasVolumeControl = true
 
     var id: String { uid }
 

@@ -1,4 +1,5 @@
 import AppKit
+import AudioToolbox
 import CoreAudio
 import Foundation
 import os
@@ -28,7 +29,7 @@ final class CoreAudioSystem: AudioSystem {
                   !uid.hasPrefix(AudioRoutingConstants.aggregateUIDPrefix)
             else { return nil }
             let name = (try? CoreAudioProperty.string(id, kAudioObjectPropertyName)) ?? uid
-            return AudioOutputDevice(objectID: id, uid: uid, name: name)
+            return AudioOutputDevice(objectID: id, uid: uid, name: name, hasVolumeControl: hasVolumeControl(id))
         }
     }
 
@@ -96,6 +97,17 @@ final class CoreAudioSystem: AudioSystem {
             NSWorkspace.shared.notificationCenter.removeObserver(launchObserver)
             MainActor.assumeIsolated { observer.stop() }
         }
+    }
+
+    /// The volume macOS's own slider and volume keys change (it covers devices that only have
+    /// per-channel controls).
+    private func hasVolumeControl(_ device: AudioObjectID) -> Bool {
+        var address = CoreAudioProperty.address(
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioObjectPropertyScopeOutput
+        )
+        var isSettable = DarwinBoolean(false)
+        return AudioObjectHasProperty(device, &address)
+            && AudioObjectIsPropertySettable(device, &address, &isSettable) == noErr && isSettable.boolValue
     }
 
     private func hasOutputStreams(_ device: AudioObjectID) -> Bool {

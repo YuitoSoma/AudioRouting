@@ -7,8 +7,8 @@ struct AudioRoutingApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            if let routingManager = model.routingManager {
-                MenuContentView(router: routingManager, loginItem: model.loginItem)
+            if let routingManager = model.routingManager, let volumeKeys = model.volumeKeys {
+                MenuContentView(router: routingManager, loginItem: model.loginItem, volumeKeys: volumeKeys)
             } else {
                 Text(model.inactiveReason)
                 Button("AudioRouting を終了") { NSApplication.shared.terminate(nil) }
@@ -36,6 +36,7 @@ final class AppModel {
     /// Nil while running the self-test or hosting unit tests: then no routes are created from
     /// the saved settings and nothing is monitored.
     let routingManager: RoutingManager?
+    let volumeKeys: VolumeKeyController?
     let loginItem = LoginItemController(service: MainAppLoginItemService())
     /// Lets MacRemoteViewer (over SSH) read and change the routes; see RemoteControl.
     private var remoteControl: RemoteControl?
@@ -54,12 +55,14 @@ final class AppModel {
     init() {
         if let reportPath = SelfTest.requestedReportPath {
             routingManager = nil
+            volumeKeys = nil
             inactiveReason = "セルフテスト実行中…"
             SelfTest.runAndQuit(reportPath: reportPath)
             return
         }
         if Self.isHostingUnitTests {
             routingManager = nil
+            volumeKeys = nil
             inactiveReason = "テスト実行中"
             return
         }
@@ -75,6 +78,12 @@ final class AppModel {
             scheduler: scheduler
         )
         self.routingManager = routingManager
+        let overlay = VolumeOverlay(scheduler: scheduler)
+        let volumeKeys = VolumeKeyController(
+            router: routingManager, tap: VolumeKeyEventTap(), scheduler: scheduler,
+            showVolume: { overlay.show(volume: $0, muted: $1) }
+        )
+        self.volumeKeys = volumeKeys
         routingManager.onPermissionStatusChange = { [weak self] status in
             self?.updatePermissionPolling(status)
         }
@@ -88,7 +97,8 @@ final class AppModel {
         restartObservation = system.observeServiceRestart { [routingManager] in
             routingManager.audioServiceRestarted()
         }
-        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager, remote] in
+        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager, remote, volumeKeys] in
+            volumeKeys.stop()
             remote.stop()
             routingManager.stopAll()
             ProcessRouter.waitForTeardowns(timeout: 2)
@@ -97,8 +107,9 @@ final class AppModel {
             routingManager.systemDidWake()
         }
         // The menu is about to open: show fresh login item and permission state.
-        observe(NotificationCenter.default, NSMenu.didBeginTrackingNotification) { [weak self, routingManager] in
+        observe(NotificationCenter.default, NSMenu.didBeginTrackingNotification) { [weak self, routingManager, volumeKeys] in
             self?.loginItem.refresh()
+            volumeKeys.refresh()
             routingManager.refreshPermission()
         }
     }

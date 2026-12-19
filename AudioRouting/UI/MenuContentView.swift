@@ -3,7 +3,11 @@ import SwiftUI
 struct MenuContentView: View {
     let router: RoutingManager
     let loginItem: LoginItemController
+    let volumeKeys: VolumeKeyController
 
+    private static let accessibilitySettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    )!
     private static let audioCaptureSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
     )!
@@ -28,6 +32,8 @@ struct MenuContentView: View {
         Divider()
 
         softwareVolumeMenu
+
+        volumeKeySection
 
         savedSettingsMenu
 
@@ -100,6 +106,20 @@ struct MenuContentView: View {
                 }
             }
             .pickerStyle(.inline)
+        }
+    }
+
+    /// The keyboard's volume keys, for a default output whose volume macOS cannot change.
+    @ViewBuilder
+    private var volumeKeySection: some View {
+        Toggle("音量キーで Mac 全体の音量を変える", isOn: Binding(
+            get: { volumeKeys.isEnabled },
+            set: { volumeKeys.setEnabled($0) }
+        ))
+        if volumeKeys.needsPermission {
+            Button("音量キーに必要な「アクセシビリティ」を許可する…") {
+                NSWorkspace.shared.open(Self.accessibilitySettingsURL)
+            }
         }
     }
 
