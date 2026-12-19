@@ -18,7 +18,10 @@
 - 出力先のデバイスが外れると既定の出力に戻り、再接続すると保存した設定どおりに戻ります。未接続のデバイスは最後に見た名前で表示します。
 - ヘルパープロセスが増減しても Tap を作り直さず、対象プロセスだけ更新します（音切れ・元スピーカーへの音漏れを防ぐ）。出力先を変えるときは新しいルートを作ってから古いルートを止めます。
 - ルートの開始に失敗したときは 2・5・15・30 秒後に自動で再試行し、それでも駄目なら出力先を選び直すまで待ちます。
-- 動作中のルートの IO が止まったら作り直します。スリープ復帰後はすべてのルートを作り直します。
+- 一覧に出ていても実際には動かない出力デバイス（音声の通信が始まらないモニターなど）は「切り替えに失敗」と表示し、同じ間隔で再試行します（0.4.2〜）。
+- 出力デバイスをつなぎ直すと、そのデバイスへのルートだけを作り直し、止まっていた再試行もやり直します。
+- ルートの停止は裏で行うので、反応しないデバイスがあってもメニューは固まりません。
+- 動作中のルートの IO が止まったら作り直します。スリープ復帰後はすべてのルートを、新しいものが動いてから古いものと入れ替えます。
 - 出力デバイスの推奨ステレオチャンネル（Audio MIDI 設定の「スピーカーを構成」）に書き込みます。
 - 「保存済みの設定」サブメニューで、起動していないアプリの設定も確認・削除できます。
 - メニューバーのアイコン: 通常はスピーカー、振り分け中は塗りつぶし、失敗や許可不足があると警告マークになります。
@@ -97,15 +100,15 @@ scripts/test.sh
 xcodebuild test -project AudioRouting.xcodeproj -scheme AudioRouting -destination 'platform=macOS,arch=arm64' -derivedDataPath build
 ```
 
-単体テストだけなら `scripts/test.sh -skip-testing:AudioRoutingTests/IntegrationTests`。
+単体テストだけなら `scripts/test.sh -skip-testing:AudioRoutingTests/IntegrationTests -skip-testing:AudioRoutingTests/EndToEndTests`。
 GitHub Actions（`.github/workflows/test.yml`）は macOS ランナーでこの単体テストを ad-hoc 署名で実行します。
 テストホストとして起動したアプリは、保存済みの設定でルートを作ったり監視を始めたりしません（セルフテスト時も同じ）。
 
 同じフォルダで複数の xcodebuild を同時に走らせないでください（`build/` と Tap の数が衝突します）。
 
 - 単体テスト: Core Audio を `AudioSystem` プロトコルの裏に隠し、モックで RoutingManager・設定保存・デバイス切断/再接続・アプリ終了・権限・IOProc のバッファコピーなどを検証
-- 結合テスト（`IntegrationTests`）: 実 Core Audio で `afplay` の音を Tap → Aggregate → 出力へ流し、音が届くことと Tap/Aggregate が残らないこと、
-  Tap の対象プロセスをその場で更新しても IO が止まらないこと、既定以外の出力デバイスへのルートを確認。権限や出力デバイスがない環境では `XCTSkip`
+- 結合テスト（`IntegrationTests`・`EndToEndTests`）: 実 Core Audio で `afplay` の音を Tap → Aggregate → 出力へ流し、音が届くことと Tap/Aggregate が残らないこと、
+  Tap の対象プロセスをその場で更新しても IO が止まらないこと、既定以外の出力デバイスへのルート、2つの音を2台へ同時に分けても混ざらないこと、素早い連続切り替えを確認。権限や出力デバイスがない環境では `XCTSkip`
 
 ### セルフテスト（インストール済みアプリで実行）
 
@@ -115,7 +118,7 @@ cat /tmp/audiorouting-self-test.txt
 ```
 
 インストール済みアプリ自身の許可で、`afplay` の検出、ルーティング、音が届くこと、Tap のその場更新、後始末を確認します。
-既定以外の出力デバイスがつながっていれば、そのデバイスへのルーティングも確認します。
+つながっているすべての出力デバイスへのルーティングを確認します。
 
 ## 既知の制約
 

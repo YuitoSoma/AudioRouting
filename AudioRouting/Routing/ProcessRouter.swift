@@ -15,7 +15,7 @@ enum TapTarget: Equatable, Sendable {
 /// process tap (original output muted) -> private aggregate device (output device + tap) -> IOProc
 /// copying the tap's input to the device's output.
 ///
-/// `stop()` destroys the IOProc, the aggregate device and the tap, in that order. Leaked taps pile
+/// `stop()` destroys (in the background) the IOProc, the aggregate device and the tap, in that order. Leaked taps pile
 /// up in the HAL, so every failure path in `start` also cleans up what it created. Both the tap and
 /// the aggregate are private, so the HAL also removes them if this process dies.
 @MainActor
@@ -30,6 +30,8 @@ final class ProcessRouter: ActiveAudioRoute {
     private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
     private let tapUUID = UUID()
+    /// The HAL accepted the tap, so it must be destroyed even if its ID is not known yet.
+    private var tapCreated = false
     /// Peak level of the audio written to the device. Only measured when created with `metering`
     /// (self-test and integration tests): it costs a pass over every output buffer.
     let meter: PeakMeter?
@@ -43,7 +45,8 @@ final class ProcessRouter: ActiveAudioRoute {
     private let onInterrupted: (@MainActor () -> Void)?
     private var healthObservations: [AudioObservation] = []
     private var pendingHealthCheck: DispatchWorkItem?
-    private let logger = Logger(subsystem: "local.audiorouting", category: "ProcessRouter")
+    nonisolated private static let logger = Logger(subsystem: "local.audiorouting", category: "ProcessRouter")
+    private var logger: Logger { Self.logger }
 
     convenience init(
         bundleID: String,
@@ -115,6 +118,16 @@ final class ProcessRouter: ActiveAudioRoute {
     private func start(device: AudioOutputDevice) throws {
         let tap = try makeTapDescription(target)
         try call("AudioHardwareCreateProcessTap") { AudioHardwareCreateProcessTap(tap, &tapID) }
+        tapCreated = true
+        // When the HAL is busy it can report success without an ID (after waiting about 1 s). The
+        // tap exists; without its ID it could neither be updated nor destroyed.
+        if tapID == kAudioObjectUnknown {
+            guard let found = Self.findTap(uid: tapUUID.uuidString, timeout: 0.5) else {
+                throw CoreAudioError(status: kAudioHardwareNotReadyError, operation: "find created tap")
+            }
+            logger.notice("\(self.bundleID, privacy: .public): tap created without an ID; found it by UID")
+            tapID = found
+        }
 
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: "AudioRouting \(bundleID)",
@@ -135,6 +148,9 @@ final class ProcessRouter: ActiveAudioRoute {
         ]
         try call("AudioHardwareCreateAggregateDevice") {
             AudioHardwareCreateAggregateDevice(description as CFDictionary, &aggregateID)
+        }
+        guard aggregateID != kAudioObjectUnknown else {
+            throw CoreAudioError(status: kAudioHardwareNotReadyError, operation: "find created aggregate")
         }
 
         deviceInputStreamCount = Self.streamCount(of: device.objectID, scope: kAudioObjectPropertyScopeInput)
@@ -199,6 +215,8 @@ final class ProcessRouter: ActiveAudioRoute {
         gain.set(value)
     }
 
+    var hasRunIO: Bool { gain.hasRun }
+
     /// True while the aggregate device exists and its IO is running.
     var isHealthy: Bool {
         guard aggregateID != kAudioObjectUnknown else { return false }
@@ -240,46 +258,88 @@ final class ProcessRouter: ActiveAudioRoute {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
-    /// Core Audio calls that failed during the last `stop()`, for diagnostics.
-    private(set) var teardownErrors: [CoreAudioError] = []
+    /// Core Audio calls that failed while this route was torn down, for diagnostics. Complete once
+    /// `waitForTeardowns` returned true.
+    var teardownErrors: [CoreAudioError] { teardownLog.withLock { $0 } }
+    private let teardownLog = OSAllocatedUnfairLock<[CoreAudioError]>(initialState: [])
 
-    /// Safe to call more than once.
+    /// The Core Audio objects of a stopped route, handed to the teardown queue.
+    private struct Teardown: @unchecked Sendable {
+        let name: String
+        let aggregateID: AudioObjectID
+        let tapID: AudioObjectID
+        let tapUID: String
+        let ioProcID: AudioDeviceIOProcID?
+        let log: OSAllocatedUnfairLock<[CoreAudioError]>
+    }
+
+    /// AudioDeviceStop can block for up to 10 s when the output device hangs, so teardown runs off
+    /// the main thread. Concurrent, so one hanging device does not keep other routes alive.
+    nonisolated private static let teardownQueue = DispatchQueue(
+        label: "local.audiorouting.teardown", qos: .userInitiated, attributes: .concurrent
+    )
+    nonisolated private static let teardownGroup = DispatchGroup()
+
+    /// Waits for the routes stopped so far (on quit, and in tests). False if it timed out; the HAL
+    /// then removes the private tap and aggregate when the process exits.
+    @discardableResult
+    nonisolated static func waitForTeardowns(timeout: TimeInterval) -> Bool {
+        teardownGroup.wait(timeout: .now() + timeout) == .success
+    }
+
+    /// Safe to call more than once. Returns at once; the Core Audio objects go away shortly after.
     func stop() {
-        teardownErrors = []
         pendingHealthCheck?.cancel()
         pendingHealthCheck = nil
         healthObservations.forEach { $0.invalidate() }
         healthObservations = []
-        if let ioProcID {
-            record("AudioDeviceStop") { AudioDeviceStop(aggregateID, ioProcID) }
-            record("AudioDeviceDestroyIOProcID") { AudioDeviceDestroyIOProcID(aggregateID, ioProcID) }
-            self.ioProcID = nil
+        guard aggregateID != kAudioObjectUnknown || tapCreated else { return }
+        let work = Teardown(name: bundleID, aggregateID: aggregateID, tapID: tapID,
+                            tapUID: tapUUID.uuidString, ioProcID: ioProcID, log: teardownLog)
+        ioProcID = nil
+        aggregateID = AudioObjectID(kAudioObjectUnknown)
+        tapID = AudioObjectID(kAudioObjectUnknown)
+        tapCreated = false
+        Self.teardownQueue.async(group: Self.teardownGroup) { Self.tearDown(work) }
+    }
+
+    nonisolated private static func tearDown(_ work: Teardown) {
+        func record(_ operation: String, _ body: () -> OSStatus) {
+            let status = timed(work.name, operation, body)
+            guard status != noErr else { return }
+            let error = CoreAudioError(status: status, operation: operation)
+            work.log.withLock { $0.append(error) }
+            logger.error("\(work.name, privacy: .public): \(error, privacy: .public)")
         }
-        if aggregateID != kAudioObjectUnknown {
-            record("AudioHardwareDestroyAggregateDevice") { AudioHardwareDestroyAggregateDevice(aggregateID) }
-            aggregateID = AudioObjectID(kAudioObjectUnknown)
+        if let ioProcID = work.ioProcID {
+            record("AudioDeviceStop") { AudioDeviceStop(work.aggregateID, ioProcID) }
+            record("AudioDeviceDestroyIOProcID") { AudioDeviceDestroyIOProcID(work.aggregateID, ioProcID) }
         }
-        if tapID != kAudioObjectUnknown {
+        if work.aggregateID != kAudioObjectUnknown {
+            record("AudioHardwareDestroyAggregateDevice") { AudioHardwareDestroyAggregateDevice(work.aggregateID) }
+        }
+        let tapID = work.tapID != kAudioObjectUnknown ? work.tapID : findTap(uid: work.tapUID, timeout: 5)
+        if let tapID {
             record("AudioHardwareDestroyProcessTap") { AudioHardwareDestroyProcessTap(tapID) }
-            tapID = AudioObjectID(kAudioObjectUnknown)
         }
     }
 
-    private func record(_ operation: String, _ body: () -> OSStatus) {
-        let status = timed(operation, body)
-        guard status != noErr else { return }
-        let error = CoreAudioError(status: status, operation: operation)
-        teardownErrors.append(error)
-        logger.error("\(self.bundleID, privacy: .public): \(error, privacy: .public)")
+    nonisolated private static func findTap(uid: String, timeout: TimeInterval) -> AudioObjectID? {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        repeat {
+            if let tap = CoreAudioProperty.object(uid: uid, kAudioHardwarePropertyTranslateUIDToTap) { return tap }
+            Thread.sleep(forTimeInterval: 0.02)
+        } while ContinuousClock.now < deadline
+        return nil
     }
 
-    /// HAL calls run on the main actor; log any that stall so hangs can be traced.
-    private func timed(_ operation: String, _ body: () -> OSStatus) -> OSStatus {
+    /// Logs HAL calls that stall, so hangs can be traced.
+    nonisolated private static func timed(_ name: String, _ operation: String, _ body: () -> OSStatus) -> OSStatus {
         let start = ContinuousClock.now
         let status = body()
         let elapsed = ContinuousClock.now - start
         if elapsed > .milliseconds(200) {
-            logger.warning("\(self.bundleID, privacy: .public): \(operation, privacy: .public) took \(elapsed, privacy: .public) (status \(status, privacy: .public))")
+            logger.warning("\(name, privacy: .public): \(operation, privacy: .public) took \(elapsed, privacy: .public) (status \(status, privacy: .public))")
         }
         return status
     }
@@ -302,7 +362,7 @@ final class ProcessRouter: ActiveAudioRoute {
     }
 
     private func call(_ operation: String, _ body: () -> OSStatus) throws {
-        let status = timed(operation, body)
+        let status = Self.timed(bundleID, operation, body)
         guard status == noErr else { throw CoreAudioError(status: status, operation: operation) }
     }
 
@@ -382,6 +442,7 @@ final class GainRamp: Sendable {
     private struct State: Sendable {
         var target: Float32
         var applied: Float32
+        var hasRun = false
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -393,6 +454,9 @@ final class GainRamp: Sendable {
 
     var target: Float32 { state.withLock { $0.target } }
 
+    /// Whether any IO cycle has run.
+    var hasRun: Bool { state.withLock { $0.hasRun } }
+
     func set(_ value: Float32) {
         let clamped = Self.clamp(value)
         state.withLock { $0.target = clamped }
@@ -403,6 +467,7 @@ final class GainRamp: Sendable {
         state.withLock { state in
             let from = state.applied
             state.applied = state.target
+            state.hasRun = true
             return (from, state.target)
         }
     }

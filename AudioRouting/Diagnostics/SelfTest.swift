@@ -73,7 +73,7 @@ enum SelfTest {
         let player: Process
         let toneURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("audiorouting-self-test-\(UUID().uuidString).wav")
         do {
-            try AudioDiagnostics.toneWAV(seconds: 8).write(to: toneURL)
+            try AudioDiagnostics.toneWAV(seconds: 8 * max(devices.count, 1)).write(to: toneURL)
             player = try AudioDiagnostics.startAfplay(toneURL)
         } catch {
             report.check("start afplay", false, "\(error)")
@@ -95,8 +95,7 @@ enum SelfTest {
         report.check("AudioProcessMonitor sees afplay playing", seen)
         guard let process = monitor.processes.first(where: { $0.pid == pid }) else { return }
 
-        var targets = [defaultDevice]
-        if let other = devices.first(where: { $0.uid != defaultUID }) { targets.append(other) }
+        let targets = [defaultDevice] + devices.filter { $0.uid != defaultUID }
 
         for device in targets {
             await checkRoute(process: process, device: device, isDefault: device.uid == defaultUID, report: &report)
@@ -153,7 +152,8 @@ enum SelfTest {
         }
 
         router.stop()
-        report.check("\(label): teardown calls succeeded", router.teardownErrors.isEmpty,
+        let tornDown = ProcessRouter.waitForTeardowns(timeout: 5)
+        report.check("\(label): teardown calls succeeded", tornDown && router.teardownErrors.isEmpty,
                      router.teardownErrors.map(\.description).joined(separator: ", "))
         let countsRightAfterStop = AudioDiagnostics.counts()
         let cleanedUp = await AudioDiagnostics.waitUntil(seconds: 3) {

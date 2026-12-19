@@ -102,7 +102,25 @@ enum CoreAudioProperty {
 
     private static let logger = Logger(subsystem: "local.audiorouting", category: "CoreAudioProperty")
 
-    /// Registers a listener block on the main queue. Returns nil (and logs why) if Core Audio refuses it.
+    /// The object with this UID (a tap or a device), or nil if the HAL does not know it (yet).
+    static func object(uid: String, _ translation: AudioObjectPropertySelector) -> AudioObjectID? {
+        var addr = address(translation)
+        var uid = uid as CFString
+        var object = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = withUnsafeMutablePointer(to: &uid) { qualifier in
+            AudioObjectGetPropertyData(systemObject, &addr, UInt32(MemoryLayout<CFString>.size), qualifier, &size, &object)
+        }
+        return status == noErr && object != kAudioObjectUnknown ? object : nil
+    }
+
+    /// Listener blocks must not run on the main queue: when an object dies during a HAL call made on
+    /// the main thread, the HAL calls its listeners with dispatch_sync, which traps if their queue is
+    /// the one it is on. They run here and hop to the main queue.
+    private static let listenerQueue = DispatchQueue(label: "local.audiorouting.listeners", qos: .userInitiated)
+
+    /// Registers a listener whose `handler` runs on the main queue, never after the observation
+    /// was invalidated. Returns nil (and logs why) if Core Audio refuses it.
     static func listen(
         _ object: AudioObjectID,
         _ selector: AudioObjectPropertySelector,
@@ -110,17 +128,22 @@ enum CoreAudioProperty {
         handler: @escaping @MainActor () -> Void
     ) -> AudioObservation? {
         var addr = address(selector, scope: scope)
+        let isActive = OSAllocatedUnfairLock(initialState: true)
         let block: AudioObjectPropertyListenerBlock = { _, _ in
-            MainActor.assumeIsolated { handler() }
+            DispatchQueue.main.async {
+                guard isActive.withLock({ $0 }) else { return }
+                MainActor.assumeIsolated { handler() }
+            }
         }
-        let status = AudioObjectAddPropertyListenerBlock(object, &addr, DispatchQueue.main, block)
+        let status = AudioObjectAddPropertyListenerBlock(object, &addr, listenerQueue, block)
         guard status == noErr else {
             logger.error("listen \(fourCC(selector), privacy: .public) on object \(object, privacy: .public): \(CoreAudioError.statusCode(status), privacy: .public)")
             return nil
         }
         return AudioObservation {
+            isActive.withLock { $0 = false }
             var addr = addr
-            AudioObjectRemovePropertyListenerBlock(object, &addr, DispatchQueue.main, block)
+            AudioObjectRemovePropertyListenerBlock(object, &addr, listenerQueue, block)
         }
     }
 

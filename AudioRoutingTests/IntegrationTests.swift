@@ -15,6 +15,7 @@ final class IntegrationTests: XCTestCase {
     override func tearDown() async throws {
         router?.stop()
         router = nil
+        ProcessRouter.waitForTeardowns(timeout: 5)
         if let player, player.isRunning {
             player.terminate()
             player.waitUntilExit()
@@ -93,6 +94,7 @@ final class IntegrationTests: XCTestCase {
         router.stop()
         router.stop() // second stop is a no-op
 
+        XCTAssertTrue(ProcessRouter.waitForTeardowns(timeout: 5))
         XCTAssertEqual(router.teardownErrors.map(\.description), [])
         // The HAL may update its object lists shortly after the destroy calls return.
         let cleanedUp = await AudioDiagnostics.waitUntil(seconds: 3) {
@@ -172,6 +174,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(router.isHealthy)
 
         router.stop()
+        XCTAssertTrue(ProcessRouter.waitForTeardowns(timeout: 5))
         XCTAssertEqual(router.teardownErrors.map(\.description), [])
         let cleanedUp = await AudioDiagnostics.waitUntil(seconds: 3) { AudioDiagnostics.counts() == baseline }
         XCTAssertTrue(cleanedUp)
