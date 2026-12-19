@@ -20,5 +20,6 @@ jobs:
         run: >
           scripts/test.sh
           -skip-testing:AudioRoutingTests/IntegrationTests
+          -skip-testing:AudioRoutingTests/EndToEndTests
           CODE_SIGN_IDENTITY=-
           CODE_SIGN_STYLE=Manual

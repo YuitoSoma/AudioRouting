@@ -508,6 +508,52 @@ final class RoutingManagerTests: XCTestCase {
         XCTAssertEqual(factory.running.map(\.deviceUID), ["headphones"])
     }
 
+    func testWakeReplacesRoutesWithoutAGap() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        manager.setSoftwareVolume(50)
+        let before = factory.events.count
+
+        manager.systemDidWake()
+        scheduler.advance(by: RoutingManager.wakeRebuildDelay)
+
+        XCTAssertEqual(Array(factory.events.dropFirst(before)), [
+            "start com.spotify.client headphones", "stop com.spotify.client headphones",
+            "start mac-volume speakers", "stop mac-volume speakers",
+        ])
+    }
+
+    /// Same UID, new Core Audio object: the device was reconnected between two reads.
+    func testReconnectedDeviceGetsANewRoute() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        manager.setOutput(app: "us.zoom.xos", deviceUID: "hdmi")
+        let zoom = factory.running.first { $0.bundleID == "us.zoom.xos" }
+
+        system.devices = [.mock(1, "speakers"), .mock(12, "headphones"), .mock(3, "hdmi")]
+        manager.deviceMonitor.refresh()
+
+        XCTAssertTrue(factory.started[0].isStopped)
+        XCTAssertEqual(factory.running.map(\.deviceUID).sorted(), ["hdmi", "headphones"])
+        XCTAssertEqual(factory.started.count, 3)
+        XCTAssertEqual(zoom?.isStopped, false, "the other device's route is left alone")
+    }
+
+    func testReconnectingADeviceThatGaveUpTriesAgain() {
+        let manager = makeManager()
+        factory.failingDeviceUIDs = ["headphones"]
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        for delay in RoutingManager.retryDelays { scheduler.advance(by: delay) }
+        XCTAssertEqual(manager.failure(for: "com.spotify.client")?.willRetry, false)
+
+        factory.failingDeviceUIDs = []
+        system.devices = [.mock(1, "speakers"), .mock(12, "headphones"), .mock(3, "hdmi")]
+        manager.deviceMonitor.refresh()
+
+        XCTAssertNil(manager.failure(for: "com.spotify.client"))
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["headphones"])
+    }
+
     // MARK: Overall state
 
     func testOverallState() {

@@ -18,6 +18,10 @@ struct AudioApp: Identifiable, Hashable, Sendable {
 @Observable
 final class AudioProcessMonitor {
     private(set) var processes: [AudioProcess] = []
+    /// Apps with a bundle ID, sorted by name. Processes without a bundle ID are left out
+    /// because settings are keyed by bundle ID, and so are daemons (not user apps).
+    /// Kept here because looking up names is slow and the status file reads this every second.
+    private(set) var apps: [AudioApp] = []
 
     /// Called after every refresh that changed the process list.
     @ObservationIgnored var onChange: (@MainActor () -> Void)?
@@ -54,18 +58,15 @@ final class AudioProcessMonitor {
         refresh()
     }
 
-    /// Apps with a bundle ID, sorted by name. Processes without a bundle ID are left out
-    /// because settings are keyed by bundle ID, and so are daemons (not user apps).
-    var apps: [AudioApp] {
-        Self.groupByApp(processes, appName: appName)
-    }
-
     var playingApps: [AudioApp] {
         apps.filter(\.isPlaying)
     }
 
     func refresh() {
         let newProcesses = system.audioProcesses().filter { $0.pid != ownPID && $0.appPID != ownPID }
+        // Grouped even when the processes are unchanged: a name may be known only after launch.
+        let newApps = Self.groupByApp(newProcesses, appName: appName)
+        if newApps != apps { apps = newApps }
         guard newProcesses != processes else { return }
         processes = newProcesses
         onChange?()

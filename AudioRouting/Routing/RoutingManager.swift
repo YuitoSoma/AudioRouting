@@ -102,6 +102,8 @@ final class RoutingManager {
     @ObservationIgnored private var attempts: [String: Int] = [:]
     @ObservationIgnored private var retryTasks: [String: ScheduledTask] = [:]
     @ObservationIgnored private var wakeTask: ScheduledTask?
+    /// The Core Audio object of each connected device, to notice one that was reconnected.
+    @ObservationIgnored private var deviceObjectIDs: [String: AudioObjectID] = [:]
     @ObservationIgnored private var volumeRoute: ActiveAudioRoute?
     @ObservationIgnored private var volumeRouteDeviceUID: String?
     @ObservationIgnored private var volumeRouteExcluded: [AudioObjectID] = []
@@ -135,6 +137,7 @@ final class RoutingManager {
         deviceMonitor.onChange = { [weak self] in self?.devicesChanged() }
         processMonitor.onChange = { [weak self] in self?.reconcile() }
         rememberDeviceNames()
+        deviceObjectIDs = currentDeviceObjectIDs()
     }
 
     // MARK: Settings
@@ -212,7 +215,20 @@ final class RoutingManager {
     /// so they are routed again when the device comes back.
     func devicesChanged() {
         rememberDeviceNames()
-        reconcile()
+        let current = currentDeviceObjectIDs()
+        // Unplugged and plugged in again before the change was read: same UID, new object. Routes
+        // to the old object are dead, and earlier failures no longer count.
+        let reconnected = Set(current.filter { uid, id in deviceObjectIDs[uid].map { $0 != id } ?? false }.keys)
+        deviceObjectIDs = current
+        for (bundleID, failure) in failedRoutes where reconnected.contains(failure.route.deviceUID) {
+            clearFailure(bundleID)
+        }
+        if let uid = volumeFailedDeviceUID, reconnected.contains(uid) { clearVolumeFailure() }
+        reconcile(rebuilding: reconnected)
+    }
+
+    private func currentDeviceObjectIDs() -> [String: AudioObjectID] {
+        Dictionary(deviceMonitor.devices.map { ($0.uid, $0.objectID) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// Saves the names of connected devices that routes use (also fills in names for settings
@@ -235,7 +251,9 @@ final class RoutingManager {
     }
 
     /// Computes the routes that should exist and creates/updates/destroys only the difference.
-    func reconcile() {
+    /// Routes to the devices in `rebuilding` are replaced even if nothing else changed; each old
+    /// route is stopped only once its replacement runs.
+    func reconcile(rebuilding rebuildUIDs: Set<String> = []) {
         updatePermissionStatus()
         let desired: [String: DesiredRoute]
         if permissionStatus == .authorized {
@@ -256,7 +274,15 @@ final class RoutingManager {
         for bundleID in Array(attempts.keys) where desired[bundleID] == nil {
             attempts[bundleID] = nil
         }
-        let plan = RoutingPlanner.plan(desired: desired, active: activeRoutes)
+        var plan = RoutingPlanner.plan(desired: desired, active: activeRoutes)
+        if !rebuildUIDs.isEmpty {
+            let planned = Set(plan.create.map(\.bundleID))
+            let rebuilt = desired.values.filter { route in
+                rebuildUIDs.contains(route.deviceUID) && activeRoutes[route.bundleID] != nil && !planned.contains(route.bundleID)
+            }
+            plan.create += rebuilt.sorted { $0.bundleID < $1.bundleID }
+            plan.update.removeAll { rebuildUIDs.contains($0.deviceUID) }
+        }
 
         for route in plan.destroy {
             stopRouter(bundleID: route.bundleID)
@@ -267,12 +293,12 @@ final class RoutingManager {
         for route in plan.create where !isWaitingForRetry(route.bundleID) {
             startRouter(route)
         }
-        reconcileVolumeRoute()
+        reconcileVolumeRoute(rebuild: deviceMonitor.defaultOutputUID.map(rebuildUIDs.contains) ?? false)
     }
 
     /// Keeps the software volume route in line with the setting, the default output and the
     /// per-app routes (whose processes it leaves out). A gain change never rebuilds the route.
-    private func reconcileVolumeRoute() {
+    private func reconcileVolumeRoute(rebuild: Bool = false) {
         // Apps routed to another device (e.g. the Mac's speakers while HDMI is the default) get
         // the same volume in their own route, so the volume really is Mac-wide.
         for router in routers.values {
@@ -300,7 +326,7 @@ final class RoutingManager {
         }
         let gain = currentGain
         let excluded = Array(Set(activeRoutes.values.flatMap(\.processObjectIDs))).sorted()
-        if let route = volumeRoute, volumeRouteDeviceUID == uid {
+        if let route = volumeRoute, volumeRouteDeviceUID == uid, !rebuild {
             route.setGain(gain)
             guard excluded != volumeRouteExcluded else { return }
             do {
@@ -402,7 +428,8 @@ final class RoutingManager {
     }
 
     /// After sleep the HAL may have stopped the aggregate devices' IO without telling anyone, so
-    /// every route is rebuilt once devices have settled.
+    /// every route is rebuilt once devices have settled. Routes that still run keep playing until
+    /// replaced, so nothing is heard on the wrong output or at full volume in between.
     func systemDidWake() {
         wakeTask?.cancel()
         wakeTask = scheduler.schedule(after: Self.wakeRebuildDelay) { [weak self] in
@@ -411,9 +438,8 @@ final class RoutingManager {
             self.logger.notice("woke from sleep; rebuilding \(self.routers.count, privacy: .public) routes")
             self.deviceMonitor.refresh()
             self.processMonitor.refresh()
-            self.stopAll()
             self.clearAllFailures()
-            self.reconcile()
+            self.reconcile(rebuilding: self.deviceMonitor.deviceUIDs)
         }
     }
 

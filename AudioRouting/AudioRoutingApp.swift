@@ -91,6 +91,7 @@ final class AppModel {
         observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager, remote] in
             remote.stop()
             routingManager.stopAll()
+            ProcessRouter.waitForTeardowns(timeout: 2)
         }
         observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { [routingManager] in
             routingManager.systemDidWake()

@@ -106,6 +106,7 @@ final class RemoteControl {
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        timer?.tolerance = interval / 10
     }
 
     /// Stops polling and removes status.json, so readers can tell the app is not running.
@@ -118,7 +119,7 @@ final class RemoteControl {
 
     /// Applies pending requests, then writes the status if it changed.
     func tick() {
-        ensureFolders()
+        if !fileManager.fileExists(atPath: requestsURL.path) { ensureFolders() }
         processRequests()
         writeStatusIfChanged()
     }
