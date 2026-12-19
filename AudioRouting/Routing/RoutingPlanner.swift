@@ -24,8 +24,9 @@ struct RoutingPlan: Equatable, Sendable {
 
 /// Pure routing computation, kept free of Core Audio so it can be unit-tested directly.
 enum RoutingPlanner {
-    /// Routes that should exist now. An app is routed only when it is running, its saved device is
-    /// connected, and that device is not already the system default (then no tap is needed).
+    /// Routes that should exist now. A running app is routed when its saved device is connected and
+    /// is not already the system default. An app with its own volume is also routed when it plays
+    /// on the default output, because its route is what scales its audio.
     static func desiredRoutes(
         settings: AppRoutingSettings,
         apps: [AudioApp],
@@ -34,11 +35,11 @@ enum RoutingPlanner {
     ) -> [String: DesiredRoute] {
         var result: [String: DesiredRoute] = [:]
         for app in apps {
-            guard let deviceUID = settings.routes[app.bundleID],
-                  connectedDeviceUIDs.contains(deviceUID),
-                  deviceUID != defaultOutputUID,
-                  !app.processes.isEmpty
-            else { continue }
+            guard !app.processes.isEmpty else { continue }
+            let saved = settings.routes[app.bundleID].flatMap { connectedDeviceUIDs.contains($0) ? $0 : nil }
+            guard let deviceUID = saved ?? defaultOutputUID, connectedDeviceUIDs.contains(deviceUID) else { continue }
+            let hasVolume = settings.appVolumes[app.bundleID]?.isNeeded ?? false
+            guard deviceUID != defaultOutputUID || hasVolume else { continue }
             result[app.bundleID] = DesiredRoute(
                 bundleID: app.bundleID,
                 deviceUID: deviceUID,

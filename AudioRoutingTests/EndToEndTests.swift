@@ -175,6 +175,35 @@ final class EndToEndTests: XCTestCase {
         XCTAssertEqual(volume.tapID, tap)
     }
 
+    /// Two apps on the default output: lowering one leaves the other alone, with no Mac-wide route.
+    func testAppVolumeScalesOnlyThatApp() async throws {
+        system.defaultUID = first.uid
+        try await play(as: "test.quiet")
+        try await play(as: "test.other")
+        let manager = makeManager()
+
+        manager.setAppVolume(app: "test.quiet", 90)
+        let heard = await hears("test.quiet")
+        XCTAssertTrue(heard)
+        let before = await peak("test.quiet")
+        let starts = factory.starts
+
+        manager.setAppVolume(app: "test.quiet", 45)
+        try await Task.sleep(for: .milliseconds(200))
+        let after = await peak("test.quiet")
+        XCTAssertEqual(after / before, 0.25, accuracy: 0.05)
+        manager.setAppVolume(app: "test.quiet", muted: true)
+        try await Task.sleep(for: .milliseconds(200))
+        let muted = await peak("test.quiet")
+        XCTAssertEqual(muted, 0)
+        XCTAssertEqual(factory.starts, starts, "volume changes keep the route")
+        XCTAssertNil(factory.routes["test.other"])
+        XCTAssertNil(factory.routes[SoftwareVolume.routeName])
+
+        manager.setAppVolume(app: "test.quiet", 100, muted: false)
+        XCTAssertNil(manager.activeRoutes["test.quiet"])
+    }
+
     /// Many quick changes of output, volume and wake-ups: the last choice wins and nothing is left behind.
     func testRapidChangesEndInTheRightStateWithoutLeaks() async throws {
         let baseline = AudioDiagnostics.counts()

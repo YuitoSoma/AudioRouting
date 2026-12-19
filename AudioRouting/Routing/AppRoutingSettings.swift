@@ -1,5 +1,29 @@
 import Foundation
 
+/// One app's own volume, on top of the Mac-wide software volume.
+struct AppVolume: Codable, Equatable, Sendable {
+    static let full = AppVolume()
+
+    /// 0...100
+    private(set) var volume: Int
+    var muted: Bool
+
+    init(volume: Int = 100, muted: Bool = false) {
+        self.volume = min(max(volume, 0), 100)
+        self.muted = muted
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(volume: try container.decodeIfPresent(Int.self, forKey: .volume) ?? 100,
+                  muted: try container.decodeIfPresent(Bool.self, forKey: .muted) ?? false)
+    }
+
+    /// Below 100 or muted: the app's audio must go through a route that scales it.
+    var isNeeded: Bool { SoftwareVolume.isNeeded(volume: volume, muted: muted) }
+    var gain: Float32 { SoftwareVolume.gain(volume: volume, muted: muted) }
+}
+
 /// Saved routing: app bundle ID -> output device UID. Apps not listed use the system default output.
 struct AppRoutingSettings: Codable, Equatable, Sendable {
     var routes: [String: String] = [:]
@@ -8,22 +32,26 @@ struct AppRoutingSettings: Codable, Equatable, Sendable {
     /// Mac-wide software volume, 0...100 (see SoftwareVolume).
     var softwareVolume: Int = 100
     var softwareMuted: Bool = false
+    /// App bundle ID -> its own volume. Apps at 100 and not muted are not listed.
+    var appVolumes: [String: AppVolume] = [:]
 
     init(routes: [String: String] = [:], deviceNames: [String: String] = [:],
-         softwareVolume: Int = 100, softwareMuted: Bool = false) {
+         softwareVolume: Int = 100, softwareMuted: Bool = false, appVolumes: [String: AppVolume] = [:]) {
         self.routes = routes
         self.deviceNames = deviceNames
         self.softwareVolume = softwareVolume
         self.softwareMuted = softwareMuted
+        self.appVolumes = appVolumes
     }
 
-    /// Older settings lack `deviceNames` and the software volume.
+    /// Older settings lack `deviceNames`, the software volume and the app volumes.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         routes = try container.decodeIfPresent([String: String].self, forKey: .routes) ?? [:]
         deviceNames = try container.decodeIfPresent([String: String].self, forKey: .deviceNames) ?? [:]
         softwareVolume = min(max(try container.decodeIfPresent(Int.self, forKey: .softwareVolume) ?? 100, 0), 100)
         softwareMuted = try container.decodeIfPresent(Bool.self, forKey: .softwareMuted) ?? false
+        appVolumes = try container.decodeIfPresent([String: AppVolume].self, forKey: .appVolumes) ?? [:]
     }
 
     /// Keeps names only for devices some route still uses.

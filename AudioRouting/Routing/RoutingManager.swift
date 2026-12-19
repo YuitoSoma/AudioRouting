@@ -9,7 +9,7 @@ protocol ActiveAudioRoute: AnyObject {
     func stop()
     /// Changes the tapped processes in place (same tap, same aggregate, no gap).
     func updateProcesses(_ processObjectIDs: [AudioObjectID]) throws
-    /// Volume applied to the route's audio (0...1); used by the software volume route.
+    /// Volume applied to the route's audio (0...1).
     func setGain(_ gain: Float32)
     /// Whether the output device has played at least one buffer. A device can be listed and accept
     /// a start, yet never run (seen with a DisplayPort monitor): the HAL gives up after about 10 s.
@@ -20,7 +20,7 @@ protocol ActiveAudioRoute: AnyObject {
 @MainActor
 protocol AudioRouteFactory {
     /// `onInterrupted` is called if the route's IO stops on its own after it started.
-    /// `gain` is the Mac-wide software volume, which covers routed apps too.
+    /// `gain` is the Mac-wide software volume times the app's own volume.
     func startRoute(
         bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
         onInterrupted: @escaping @MainActor () -> Void
@@ -42,6 +42,14 @@ enum AppRouteStatus: Equatable, Sendable {
     case deviceMissing(deviceUID: String)
     case failed(deviceUID: String, message: String)
     case needsPermission(deviceUID: String)
+}
+
+/// Why an app's own volume is not applied.
+enum AppVolumeProblem: Equatable, Sendable {
+    case needsPermission
+    case failed(message: String)
+    /// No default output device to play the app on.
+    case noDevice
 }
 
 /// A route that could not be started (or kept running).
@@ -175,6 +183,40 @@ final class RoutingManager {
         reconcile()
     }
 
+    /// Deletes everything saved for the app: its output and its volume.
+    func removeSettings(app bundleID: String) {
+        settings.appVolumes[bundleID] = nil
+        revertToDefault(app: bundleID)
+    }
+
+    // MARK: App volume
+
+    func appVolume(for bundleID: String) -> AppVolume {
+        settings.appVolumes[bundleID] ?? .full
+    }
+
+    /// Sets the app's own volume (0...100) and/or mute. Nil leaves that value as it is.
+    func setAppVolume(app bundleID: String, _ volume: Int? = nil, muted: Bool? = nil) {
+        let current = appVolume(for: bundleID)
+        let updated = AppVolume(volume: volume ?? current.volume, muted: muted ?? current.muted)
+        guard updated != current else { return }
+        settings.appVolumes[bundleID] = updated.isNeeded ? updated : nil
+        store.save(settings)
+        clearFailure(bundleID)
+        if permission.status == .unknown, updated.isNeeded {
+            requestPermission()
+        }
+        reconcile()
+    }
+
+    /// Why a running app's own volume is not applied right now; nil when it is (or none is set).
+    func appVolumeProblem(for bundleID: String) -> AppVolumeProblem? {
+        guard appVolume(for: bundleID).isNeeded, activeRoutes[bundleID] == nil else { return nil }
+        if permissionStatus != .authorized { return .needsPermission }
+        if let failure = failedRoutes[bundleID] { return .failed(message: failure.message) }
+        return .noDevice
+    }
+
     // MARK: Software volume
 
     var softwareVolume: Int { settings.softwareVolume }
@@ -299,10 +341,10 @@ final class RoutingManager {
     /// Keeps the software volume route in line with the setting, the default output and the
     /// per-app routes (whose processes it leaves out). A gain change never rebuilds the route.
     private func reconcileVolumeRoute(rebuild: Bool = false) {
-        // Apps routed to another device (e.g. the Mac's speakers while HDMI is the default) get
-        // the same volume in their own route, so the volume really is Mac-wide.
-        for router in routers.values {
-            router.setGain(currentGain)
+        // Apps with their own route (another device, or their own volume) get the Mac-wide volume
+        // there too, so the volume really is Mac-wide.
+        for (bundleID, router) in routers {
+            router.setGain(gain(for: bundleID))
         }
         guard SoftwareVolume.isNeeded(volume: settings.softwareVolume, muted: settings.softwareMuted) else {
             stopVolumeRoute()
@@ -368,6 +410,11 @@ final class RoutingManager {
     /// The gain of the Mac-wide software volume (1 at 100 and not muted).
     private var currentGain: Float32 {
         SoftwareVolume.gain(volume: settings.softwareVolume, muted: settings.softwareMuted)
+    }
+
+    /// The gain of an app's route: the Mac-wide volume times the app's own.
+    private func gain(for bundleID: String) -> Float32 {
+        currentGain * appVolume(for: bundleID).gain
     }
 
     private func stopVolumeRoute() {
@@ -456,7 +503,8 @@ final class RoutingManager {
         if let route = activeRoutes[bundleID], route.deviceUID == deviceUID {
             return .routed(deviceUID: deviceUID)
         }
-        if let failure = failedRoutes[bundleID] {
+        // A failure on another device is about the app's volume on the default output.
+        if let failure = failedRoutes[bundleID], failure.route.deviceUID == deviceUID {
             return .failed(deviceUID: deviceUID, message: failure.message)
         }
         if !deviceMonitor.deviceUIDs.contains(deviceUID) {
@@ -476,7 +524,8 @@ final class RoutingManager {
     var overallState: RoutingOverallState {
         if !failedRoutes.isEmpty { return .needsAttention }
         if case .failed = softwareVolumeState { return .needsAttention }
-        if permissionStatus != .authorized, !settings.routes.isEmpty || softwareVolumeState == .needsPermission {
+        if permissionStatus != .authorized,
+           !settings.routes.isEmpty || !settings.appVolumes.isEmpty || softwareVolumeState == .needsPermission {
             return .needsAttention
         }
         if case .on = softwareVolumeState { return .routing }
@@ -500,7 +549,7 @@ final class RoutingManager {
         let token = UUID()
         do {
             let router = try factory.startRoute(
-                bundleID: bundleID, processObjectIDs: route.processObjectIDs, device: device, gain: currentGain,
+                bundleID: bundleID, processObjectIDs: route.processObjectIDs, device: device, gain: gain(for: bundleID),
                 onInterrupted: { [weak self] in self?.routeInterrupted(bundleID: bundleID, token: token) }
             )
             routers.removeValue(forKey: bundleID)?.stop()
