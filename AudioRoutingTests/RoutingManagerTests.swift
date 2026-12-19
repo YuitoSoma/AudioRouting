@@ -457,6 +457,29 @@ final class RoutingManagerTests: XCTestCase {
         XCTAssertEqual(scheduler.pendingDelays, [RoutingManager.retryDelays[1]], "attempts are not reset by a start that dies at once")
     }
 
+    /// A listed device that never plays (the HAL gives up after about 10 s) must be reported, not
+    /// restarted forever with the app silent.
+    func testDeviceThatNeverRunsBacksOffAndGivesUp() {
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+
+        for delay in RoutingManager.retryDelays {
+            factory.running[0].hasRunIO = false
+            scheduler.advance(by: RoutingManager.stableRunTime + 1)
+            factory.running[0].interrupt()
+            XCTAssertTrue(factory.running.isEmpty)
+            XCTAssertEqual(manager.failure(for: "com.spotify.client")?.message, RoutingManager.outputNeverRanMessage)
+            XCTAssertEqual(scheduler.pendingDelays, [delay])
+            scheduler.advance(by: delay)
+        }
+        factory.running[0].hasRunIO = false
+        scheduler.advance(by: RoutingManager.stableRunTime + 1)
+        factory.running[0].interrupt()
+
+        XCTAssertEqual(manager.failure(for: "com.spotify.client")?.willRetry, false)
+        XCTAssertEqual(manager.overallState, .needsAttention)
+    }
+
     func testInterruptionFromAnOldRouterIsIgnored() {
         let manager = makeManager()
         manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")

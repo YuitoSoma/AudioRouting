@@ -11,6 +11,9 @@ protocol ActiveAudioRoute: AnyObject {
     func updateProcesses(_ processObjectIDs: [AudioObjectID]) throws
     /// Volume applied to the route's audio (0...1); used by the software volume route.
     func setGain(_ gain: Float32)
+    /// Whether the output device has played at least one buffer. A device can be listed and accept
+    /// a start, yet never run (seen with a DisplayPort monitor): the HAL gives up after about 10 s.
+    var hasRunIO: Bool { get }
 }
 
 /// Starts a route for a set of process objects to one device. The real one is ProcessRouter.
@@ -67,7 +70,9 @@ final class RoutingManager {
     static let retryDelays: [TimeInterval] = [2, 5, 15, 30]
     /// A route interrupted sooner than this after starting counts as a failed attempt (back-off);
     /// one that ran longer is restarted at once.
+    /// A route whose device never played a buffer is a failed attempt however long it took.
     static let stableRunTime: TimeInterval = 10
+    static let outputNeverRanMessage = "出力デバイスが動いていません（接続し直すか、電源を入れ直してください）"
     /// After wake, wait for devices to come back before rebuilding the routes.
     static let wakeRebuildDelay: TimeInterval = 1.5
 
@@ -106,6 +111,8 @@ final class RoutingManager {
     @ObservationIgnored private var volumeRetryTask: ScheduledTask?
     /// The volume route failed and waits for its retry.
     @ObservationIgnored private var volumeWaitingForRetry = false
+    /// The default output the volume route last failed on.
+    @ObservationIgnored private var volumeFailedDeviceUID: String?
     @ObservationIgnored private let logger = Logger(subsystem: "local.audiorouting", category: "RoutingManager")
 
     init(
@@ -287,6 +294,10 @@ final class RoutingManager {
             softwareVolumeState = .noDevice
             return
         }
+        // A failure is about one device; another default output gets a fresh start.
+        if let failedUID = volumeFailedDeviceUID, failedUID != uid {
+            clearVolumeFailure()
+        }
         let gain = currentGain
         let excluded = Array(Set(activeRoutes.values.flatMap(\.processObjectIDs))).sorted()
         if let route = volumeRoute, volumeRouteDeviceUID == uid {
@@ -324,7 +335,7 @@ final class RoutingManager {
         } catch {
             logger.error("start volume route -> \(device.uid, privacy: .public): \(error, privacy: .public)")
             stopVolumeRoute()
-            recordVolumeFailure(Self.userMessage(error))
+            recordVolumeFailure(Self.userMessage(error), deviceUID: device.uid)
         }
     }
 
@@ -341,19 +352,21 @@ final class RoutingManager {
     }
 
     private func volumeRouteInterrupted(token: UUID) {
-        guard volumeRouteToken == token, volumeRoute != nil else { return }
+        guard volumeRouteToken == token, let route = volumeRoute, let deviceUID = volumeRouteDeviceUID else { return }
+        let hasRunIO = route.hasRunIO
         let ranFor = scheduler.now - volumeRouteStartTime
-        logger.error("volume route interrupted after \(ranFor, privacy: .public) s")
+        logger.error("volume route interrupted after \(ranFor, privacy: .public) s (device ran: \(hasRunIO, privacy: .public))")
         stopVolumeRoute()
-        if ranFor >= Self.stableRunTime {
+        if hasRunIO, ranFor >= Self.stableRunTime {
             volumeAttempts = 0
             reconcile()
         } else {
-            recordVolumeFailure("出力が止まりました")
+            recordVolumeFailure(Self.interruptionMessage(hasRunIO: hasRunIO), deviceUID: deviceUID)
         }
     }
 
-    private func recordVolumeFailure(_ message: String) {
+    private func recordVolumeFailure(_ message: String, deviceUID: String) {
+        volumeFailedDeviceUID = deviceUID
         volumeAttempts += 1
         volumeRetryTask?.cancel()
         volumeRetryTask = nil
@@ -373,6 +386,7 @@ final class RoutingManager {
         volumeRetryTask?.cancel()
         volumeRetryTask = nil
         volumeWaitingForRetry = false
+        volumeFailedDeviceUID = nil
         volumeAttempts = 0
     }
 
@@ -501,13 +515,14 @@ final class RoutingManager {
     private func routeInterrupted(bundleID: String, token: UUID) {
         guard routerTokens[bundleID] == token, let route = activeRoutes[bundleID] else { return }
         let ranFor = scheduler.now - (routeStartTimes[bundleID] ?? scheduler.now)
-        logger.error("route \(bundleID, privacy: .public) interrupted after \(ranFor, privacy: .public) s")
+        let hasRunIO = routers[bundleID]?.hasRunIO ?? false
+        logger.error("route \(bundleID, privacy: .public) interrupted after \(ranFor, privacy: .public) s (device ran: \(hasRunIO, privacy: .public))")
         stopRouter(bundleID: bundleID)
-        if ranFor >= Self.stableRunTime {
+        if hasRunIO, ranFor >= Self.stableRunTime {
             attempts[bundleID] = nil
             reconcile()
         } else {
-            recordFailure(route, message: "出力が止まりました")
+            recordFailure(route, message: Self.interruptionMessage(hasRunIO: hasRunIO))
             // The app is no longer routed: the software volume must cover it again.
             reconcileVolumeRoute()
         }
@@ -555,6 +570,10 @@ final class RoutingManager {
             clearFailure(bundleID)
         }
         clearVolumeFailure()
+    }
+
+    private static func interruptionMessage(hasRunIO: Bool) -> String {
+        hasRunIO ? "出力が止まりました" : outputNeverRanMessage
     }
 
     private static func userMessage(_ error: Error) -> String {

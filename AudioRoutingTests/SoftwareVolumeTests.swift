@@ -60,6 +60,26 @@ final class SoftwareVolumeTests: XCTestCase {
         XCTAssertEqual(manager.overallState, .routing)
     }
 
+    func testDefaultOutputThatNeverRunsFailsAndAnotherDefaultStartsAtOnce() throws {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+        let route = try XCTUnwrap(factory.runningVolume.first)
+        route.hasRunIO = false
+        scheduler.advance(by: RoutingManager.stableRunTime + 1)
+
+        route.interrupt()
+
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+        XCTAssertEqual(manager.softwareVolumeState, .failed(message: RoutingManager.outputNeverRanMessage))
+
+        system.defaultUID = "speakers"
+        manager.deviceMonitor.refresh()
+
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["speakers"])
+        XCTAssertEqual(manager.softwareVolumeState, .on(deviceUID: "speakers"))
+        XCTAssertTrue(scheduler.pendingDelays.isEmpty)
+    }
+
     func testChangingVolumeKeepsRouteAndChangesGain() throws {
         let manager = makeManager()
         manager.setSoftwareVolume(50)

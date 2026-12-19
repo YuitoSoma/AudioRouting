@@ -199,6 +199,8 @@ final class ProcessRouter: ActiveAudioRoute {
         gain.set(value)
     }
 
+    var hasRunIO: Bool { gain.hasRun }
+
     /// True while the aggregate device exists and its IO is running.
     var isHealthy: Bool {
         guard aggregateID != kAudioObjectUnknown else { return false }
@@ -382,6 +384,7 @@ final class GainRamp: Sendable {
     private struct State: Sendable {
         var target: Float32
         var applied: Float32
+        var hasRun = false
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -393,6 +396,9 @@ final class GainRamp: Sendable {
 
     var target: Float32 { state.withLock { $0.target } }
 
+    /// Whether any IO cycle has run.
+    var hasRun: Bool { state.withLock { $0.hasRun } }
+
     func set(_ value: Float32) {
         let clamped = Self.clamp(value)
         state.withLock { $0.target = clamped }
@@ -403,6 +409,7 @@ final class GainRamp: Sendable {
         state.withLock { state in
             let from = state.applied
             state.applied = state.target
+            state.hasRun = true
             return (from, state.target)
         }
     }

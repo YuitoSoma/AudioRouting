@@ -80,6 +80,7 @@ final class MockRouteFactory: AudioRouteFactory {
         private(set) var updateCount = 0
         private(set) var gain: Float32
         var failUpdate = false
+        var hasRunIO = true
         let interrupt: @MainActor () -> Void
         /// Order in which routes were started and stopped, shared with the factory.
         private let log: (String) -> Void
