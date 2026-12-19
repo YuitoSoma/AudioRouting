@@ -41,9 +41,11 @@ struct MenuContentView: View {
         .keyboardShortcut("q")
     }
 
-    /// Apps playing now, plus running apps that have a saved route.
+    /// Apps playing now, plus running apps that have a saved route or volume.
     private var listedApps: [AudioApp] {
-        router.processMonitor.apps.filter { $0.isPlaying || router.selectedDeviceUID(for: $0.bundleID) != nil }
+        router.processMonitor.apps.filter {
+            $0.isPlaying || router.selectedDeviceUID(for: $0.bundleID) != nil || router.appVolume(for: $0.bundleID).isNeeded
+        }
     }
 
     /// Device menu labels, with same-named devices told apart.
@@ -117,9 +119,9 @@ struct MenuContentView: View {
                 Text("保存済みの設定はありません")
             } else {
                 ForEach(saved) { entry in
-                    Menu("\(entry.appName) → \(entry.deviceName)") {
-                        Button("この設定を削除（既定の出力に戻す）") {
-                            router.revertToDefault(app: entry.bundleID)
+                    Menu(entry.title) {
+                        Button("この設定を削除（既定の出力・音量 100% に戻す）") {
+                            router.removeSettings(app: entry.bundleID)
                         }
                     }
                 }
@@ -151,8 +153,10 @@ struct MenuContentView: View {
         let labels = deviceLabels
         return Menu(menuTitle(app)) {
             if let failure = router.failure(for: app.bundleID) {
-                Text("切り替えに失敗しました: \(failure.message)")
-                Text(failure.willRetry ? "しばらくして自動で再試行します" : "出力先をもう一度選ぶと再試行します")
+                // A route to a device other than the chosen one exists only for the volume.
+                let isVolumeOnly = failure.route.deviceUID != selection.wrappedValue
+                Text("\(isVolumeOnly ? "音量を変えられませんでした" : "切り替えに失敗しました"): \(failure.message)")
+                Text(failure.willRetry ? "しばらくして自動で再試行します" : "出力先か音量を選び直すと再試行します")
                 Divider()
             }
             Picker("出力先", selection: selection) {
@@ -166,10 +170,49 @@ struct MenuContentView: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            Divider()
+            appVolumeMenu(app)
+        }
+    }
+
+    private func appVolumeMenu(_ app: AudioApp) -> some View {
+        let current = router.appVolume(for: app.bundleID)
+        return Menu(current.label) {
+            switch router.appVolumeProblem(for: app.bundleID) {
+            case .needsPermission:
+                Text("「システム音声の録音」の許可が必要です")
+                Divider()
+            case .noDevice:
+                Text("既定の出力デバイスがありません")
+                Divider()
+            case .failed, nil:
+                // A failure is shown in the app's own menu.
+                EmptyView()
+            }
+            Toggle("消音", isOn: Binding(
+                get: { router.appVolume(for: app.bundleID).muted },
+                set: { router.setAppVolume(app: app.bundleID, muted: $0) }
+            ))
+            Picker("音量", selection: Binding<Int>(
+                get: { router.appVolume(for: app.bundleID).volume },
+                set: { router.setAppVolume(app: app.bundleID, $0, muted: false) }
+            )) {
+                ForEach(Self.volumeSteps(including: current.volume), id: \.self) { step in
+                    Text("\(step)%").tag(step)
+                }
+            }
+            .pickerStyle(.inline)
         }
     }
 
     private func menuTitle(_ app: AudioApp) -> String {
+        let volume = router.appVolume(for: app.bundleID)
+        guard volume.isNeeded else { return routeTitle(app) }
+        let problem = router.appVolumeProblem(for: app.bundleID) == nil ? "" : "（未適用）"
+        return "\(routeTitle(app)) · \(volume.label)\(problem)"
+    }
+
+    private func routeTitle(_ app: AudioApp) -> String {
         switch router.status(for: app.bundleID) {
         case .systemDefault:
             return app.name
@@ -202,13 +245,25 @@ struct MenuContentView: View {
     }
 }
 
+extension AppVolume {
+    /// "音量 50%" or "消音".
+    var label: String { muted ? "消音" : "音量 \(volume)%" }
+}
+
 /// The "saved settings" submenu's rows, sorted by app name.
 enum SavedRouteList {
     struct Entry: Identifiable, Equatable {
         let bundleID: String
         let appName: String
-        let deviceName: String
+        /// Nil when only a volume is saved (the app plays on the default output).
+        let deviceName: String?
+        var volume: AppVolume?
         var id: String { bundleID }
+
+        var title: String {
+            [deviceName.map { "\(appName) → \($0)" } ?? appName, volume?.label]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
     }
 
     @MainActor
@@ -217,8 +272,11 @@ enum SavedRouteList {
         appName: (String) -> String,
         deviceName: (String) -> String
     ) -> [Entry] {
-        settings.routes
-            .map { Entry(bundleID: $0.key, appName: appName($0.key), deviceName: deviceName($0.value)) }
+        Set(settings.routes.keys).union(settings.appVolumes.keys)
+            .map {
+                Entry(bundleID: $0, appName: appName($0), deviceName: settings.routes[$0].map(deviceName),
+                      volume: settings.appVolumes[$0])
+            }
             .sorted { $0.appName.localizedStandardCompare($1.appName) == .orderedAscending }
     }
 }
