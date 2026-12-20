@@ -20,6 +20,12 @@ final class MockAudioSystem: AudioSystem {
 
     func outputDevices() -> [AudioOutputDevice] { deviceReads += 1; return devices }
     func defaultOutputDeviceUID() -> String? { defaultUID }
+    private(set) var defaultChanges: [String] = []
+    func setDefaultOutputDevice(_ device: AudioOutputDevice) -> Bool {
+        defaultUID = device.uid
+        defaultChanges.append(device.uid)
+        return true
+    }
     func audioProcesses() -> [AudioProcess] { processReads += 1; return processes }
 
     func observeDevices(_ handler: @escaping @MainActor () -> Void) -> AudioObservation {
@@ -58,8 +64,8 @@ final class MockAudioSystem: AudioSystem {
 }
 
 extension AudioOutputDevice {
-    static func mock(_ id: AudioObjectID, _ uid: String, _ name: String? = nil, hasVolumeControl: Bool = true) -> AudioOutputDevice {
-        AudioOutputDevice(objectID: id, uid: uid, name: name ?? uid, hasVolumeControl: hasVolumeControl)
+    static func mock(_ id: AudioObjectID, _ uid: String, _ name: String? = nil, hasVolumeControl: Bool = true, isDisplay: Bool = false) -> AudioOutputDevice {
+        AudioOutputDevice(objectID: id, uid: uid, name: name ?? uid, hasVolumeControl: hasVolumeControl, isDisplay: isDisplay)
     }
 }
 

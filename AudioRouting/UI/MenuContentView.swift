@@ -240,6 +240,8 @@ struct MenuContentView: View {
             return "\(app.name) → \(deviceLabel(uid))"
         case .deviceMissing(let uid):
             return "\(app.name) → \(deviceLabel(uid))（未接続・既定の出力で再生中）"
+        case .displayBusy(let uid, let playing):
+            return "\(app.name) → \(deviceLabel(uid))（同時に鳴らせないため \(deviceLabel(playing)) を優先中）"
         case .failed(let uid, _):
             let retrying = router.failure(for: app.bundleID)?.willRetry == true
             return "\(app.name) → \(deviceLabel(uid))（\(retrying ? "切り替えに失敗・再試行待ち" : "切り替えに失敗")）"

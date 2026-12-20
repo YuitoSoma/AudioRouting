@@ -39,6 +39,13 @@ final class AudioDeviceMonitor {
         devices.first { $0.uid == uid }
     }
 
+    /// Changes the Mac's default output; `onChange` is not called for it.
+    func setDefaultOutput(_ device: AudioOutputDevice) -> Bool {
+        guard system.setDefaultOutputDevice(device) else { return false }
+        defaultOutputUID = device.uid
+        return true
+    }
+
     func refresh() {
         let newDevices = system.outputDevices()
         let newDefault = system.defaultOutputDeviceUID()

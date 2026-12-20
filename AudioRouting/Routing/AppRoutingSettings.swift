@@ -34,6 +34,10 @@ struct AppRoutingSettings: Codable, Equatable, Sendable {
     var softwareMuted: Bool = false
     /// App bundle ID -> its own volume. Apps at 100 and not muted are not listed.
     var appVolumes: [String: AppVolume] = [:]
+    /// The HDMI/DisplayPort output the user chose last (see DisplayAudioPolicy).
+    var preferredDisplayUID: String?
+    /// The user's default output while another display stands in for it.
+    var displacedDefaultUID: String?
 
     init(routes: [String: String] = [:], deviceNames: [String: String] = [:],
          softwareVolume: Int = 100, softwareMuted: Bool = false, appVolumes: [String: AppVolume] = [:]) {
@@ -52,6 +56,8 @@ struct AppRoutingSettings: Codable, Equatable, Sendable {
         softwareVolume = min(max(try container.decodeIfPresent(Int.self, forKey: .softwareVolume) ?? 100, 0), 100)
         softwareMuted = try container.decodeIfPresent(Bool.self, forKey: .softwareMuted) ?? false
         appVolumes = try container.decodeIfPresent([String: AppVolume].self, forKey: .appVolumes) ?? [:]
+        preferredDisplayUID = try container.decodeIfPresent(String.self, forKey: .preferredDisplayUID)
+        displacedDefaultUID = try container.decodeIfPresent(String.self, forKey: .displacedDefaultUID)
     }
 
     /// Keeps names only for devices some route still uses.

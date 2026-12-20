@@ -1,0 +1,324 @@
+import CoreAudio
+import XCTest
+@testable import AudioRouting
+
+@MainActor
+private final class MockDisplayHardware: DisplayAudioHardware {
+    var samples: [String: DisplayEngineSample] = [:]
+    private(set) var restarts: [String] = []
+    var finishesRestarts = true
+    /// Called for each restart, e.g. to make the engine run again.
+    var onRestart: (@MainActor (String) -> Void)?
+
+    func sample(deviceUID: String) -> DisplayEngineSample? { samples[deviceUID] }
+    func restartLink(of device: AudioOutputDevice, completion: @escaping @MainActor (Bool) -> Void) {
+        restarts.append(device.uid)
+        onRestart?(device.uid)
+        if finishesRestarts { completion(true) }
+    }
+
+    func set(_ uid: String, running: Bool, count: Int) {
+        samples[uid] = DisplayEngineSample(isRunning: running, transferCount: count)
+    }
+    func move(_ uid: String) { set(uid, running: true, count: (samples[uid]?.transferCount ?? 0) + 4) }
+}
+
+/// Noticing a stuck display and restarting its audio.
+@MainActor
+final class DisplayAudioKeeperTests: XCTestCase {
+    private var hardware: MockDisplayHardware!
+    private var scheduler: ManualScheduler!
+    private var displays: [AudioOutputDevice] = []
+    private var recovered: [String] = []
+    private var keeper: DisplayAudioKeeper!
+
+    override func setUp() async throws {
+        hardware = MockDisplayHardware()
+        scheduler = ManualScheduler()
+        displays = [.mock(1, "monitor", isDisplay: true)]
+        recovered = []
+        keeper = DisplayAudioKeeper(displays: { [unowned self] in self.displays }, hardware: hardware, scheduler: scheduler,
+                                    onRecovered: { [unowned self] in self.recovered.append($0) })
+        keeper.start()
+    }
+
+    override func tearDown() async throws { keeper.stop() }
+
+    private func run(_ seconds: Int, moving: Bool = false) {
+        for _ in 0..<seconds {
+            if moving { hardware.move("monitor") }
+            scheduler.advance(by: 1)
+        }
+    }
+
+    func testWorkingOrIdleDisplayIsLeftAlone() {
+        hardware.set("monitor", running: true, count: 0)
+        run(60, moving: true)
+        hardware.set("monitor", running: false, count: 99)
+        run(60)
+        XCTAssertEqual(hardware.restarts, [])
+        XCTAssertEqual(recovered, [])
+    }
+
+    func testStuckDisplayIsRestartedWithinSecondsAndReported() {
+        hardware.set("monitor", running: true, count: 0)
+        run(3, moving: true)
+        // Another display was connected: the engine stops moving while an app keeps it open.
+        hardware.onRestart = { [unowned self] in self.hardware.set($0, running: true, count: 1) }
+        run(4)
+        XCTAssertEqual(hardware.restarts, ["monitor"])
+        run(5, moving: true)
+        XCTAssertEqual(hardware.restarts, ["monitor"])
+        XCTAssertEqual(recovered, ["monitor"])
+    }
+
+    func testRestartsThatDoNotHelpAreSpacedOut() {
+        hardware.set("monitor", running: true, count: 7)
+        run(40)
+        XCTAssertEqual(hardware.restarts.count, 4, "after 2, 5 and 15 s")
+        run(600)
+        XCTAssertLessThanOrEqual(hardware.restarts.count, 15, "then about once a minute")
+        XCTAssertEqual(recovered, [])
+    }
+
+    func testAChangeOfDevicesGivesAFreshStart() {
+        hardware.set("monitor", running: true, count: 7)
+        run(40)
+        let before = hardware.restarts.count
+        keeper.devicesChanged()
+        run(3)
+        XCTAssertEqual(hardware.restarts.count, before + 1)
+    }
+
+    func testOneRestartAtATime() {
+        hardware.finishesRestarts = false
+        hardware.set("monitor", running: true, count: 7)
+        run(60)
+        XCTAssertEqual(hardware.restarts.count, 1)
+    }
+
+    func testDisplayNotInUseOrWithoutDriverIsIgnored() {
+        displays = []
+        hardware.set("monitor", running: true, count: 7)
+        run(10)
+        displays = [.mock(2, "usb-display", isDisplay: true)]
+        run(10)
+        XCTAssertEqual(hardware.restarts, [])
+    }
+
+    func testStopEndsChecking() {
+        keeper.stop()
+        hardware.set("monitor", running: true, count: 7)
+        run(10)
+        XCTAssertEqual(hardware.restarts, [])
+        XCTAssertEqual(scheduler.pendingCount, 0)
+    }
+
+    func testPicksAnotherBitDepthAtTheSameRate() {
+        func format(_ rate: Double, _ bits: UInt32, _ channels: UInt32 = 2) -> AudioStreamBasicDescription {
+            AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM, mFormatFlags: 4, mBytesPerPacket: 8,
+                                        mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: channels, mBitsPerChannel: bits, mReserved: 0)
+        }
+        let all = [format(48000, 24), format(44100, 24), format(44100, 16), format(48000, 20), format(48000, 16), format(48000, 16, 8)]
+        let picked = DCPDisplayAudioHardware.otherFormat(than: format(48000, 24), in: all)
+        XCTAssertEqual(picked?.mBitsPerChannel, 16)
+        XCTAssertEqual(picked?.mSampleRate, 48000)
+        XCTAssertEqual(picked?.mChannelsPerFrame, 2)
+        XCTAssertNil(DCPDisplayAudioHardware.otherFormat(than: format(48000, 24), in: [format(48000, 24), format(44100, 16)]))
+    }
+}
+
+/// Which display plays when macOS lets only one.
+@MainActor
+final class OneDisplayTests: XCTestCase {
+    private let chrome = "com.google.Chrome", music = "com.apple.Music"
+    private let monitor = AudioOutputDevice.mock(1, "monitor", isDisplay: true)
+    private let elgato = AudioOutputDevice.mock(2, "elgato", isDisplay: true)
+    private let speakers = AudioOutputDevice.mock(3, "speakers")
+    private var system: MockAudioSystem!
+    private var factory: MockRouteFactory!
+    private var store: MemorySettingsStore!
+    private var scheduler: ManualScheduler!
+
+    override func setUp() async throws {
+        system = MockAudioSystem()
+        system.devices = [monitor, elgato, speakers]
+        system.defaultUID = "monitor"
+        system.processes = [.mock(10, pid: 100, chrome), .mock(20, pid: 200, music)]
+        factory = MockRouteFactory()
+        store = MemorySettingsStore()
+        scheduler = ManualScheduler()
+    }
+
+    private func makeManager(onlyOne: Bool = true) -> RoutingManager {
+        let manager = RoutingManager(
+            deviceMonitor: AudioDeviceMonitor(system: system),
+            processMonitor: AudioProcessMonitor(system: system, ownPID: 999, appName: { $0.bundleID }),
+            factory: factory, permission: MockPermission(.authorized), store: store, scheduler: scheduler,
+            onlyOneDisplayPlays: onlyOne
+        )
+        manager.reconcile()
+        return manager
+    }
+
+    private func change(devices: [AudioOutputDevice], defaultUID: String) {
+        system.devices = devices
+        system.defaultUID = defaultUID
+        system.notifyDevices()
+    }
+
+    func testPolicy() {
+        func winner(_ defaultUID: String?, _ targets: Set<String>, _ preferred: String? = nil) -> String? {
+            DisplayAudioPolicy.winner(displays: ["a", "b"], defaultUID: defaultUID, routeTargets: targets, preferred: preferred)
+        }
+        XCTAssertNil(winner("speakers", []))
+        XCTAssertNil(winner(nil, ["speakers"], "a"))
+        XCTAssertEqual(winner("a", []), "a")
+        XCTAssertEqual(winner("a", [], "b"), "a", "a preference nobody uses does not count")
+        XCTAssertEqual(winner("a", ["b"]), "b")
+        XCTAssertEqual(winner("a", ["b"], "a"), "a")
+        XCTAssertEqual(winner("a", ["a", "b"], "b"), "b")
+        XCTAssertEqual(winner("speakers", ["b"], "a"), "b")
+    }
+
+    /// The everyday case: everything plays on the monitor and the Elgato comes and goes.
+    func testConnectingAnotherDisplayChangesNothing() {
+        store.stored = AppRoutingSettings(routes: [chrome: "monitor"], softwareVolume: 50)
+        system.devices = [monitor, speakers]
+        let manager = makeManager()
+        let started = factory.started.count
+        for devices in [[monitor, elgato, speakers], [monitor, speakers], [monitor, elgato, speakers]] {
+            change(devices: devices, defaultUID: "monitor")
+        }
+        XCTAssertEqual(factory.started.count, started)
+        XCTAssertEqual(system.defaultChanges, [])
+        XCTAssertEqual(manager.displaysInUse.map(\.uid), ["monitor"])
+        XCTAssertEqual(manager.status(for: chrome), .routed(deviceUID: "monitor"))
+    }
+
+    func testSendingAnAppToTheOtherDisplayMovesTheDefaultAndBack() {
+        let manager = makeManager()
+        manager.setSoftwareVolume(50)
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+
+        XCTAssertEqual(system.defaultChanges, ["elgato"])
+        XCTAssertEqual(manager.displaysInUse.map(\.uid), ["elgato"])
+        XCTAssertEqual(store.stored.displacedDefaultUID, "monitor")
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["elgato"])
+        XCTAssertEqual(manager.status(for: chrome), .routed(deviceUID: "elgato"))
+
+        manager.setOutput(app: chrome, deviceUID: nil)
+
+        XCTAssertEqual(system.defaultChanges, ["elgato", "monitor"])
+        XCTAssertNil(store.stored.displacedDefaultUID)
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["monitor"])
+        XCTAssertEqual(manager.displaysInUse.map(\.uid), ["monitor"])
+    }
+
+    func testSavedRouteFollowsTheDisplayAsItComesAndGoes() {
+        store.stored = AppRoutingSettings(routes: [chrome: "elgato"])
+        system.devices = [monitor, speakers]
+        let manager = makeManager()
+        XCTAssertEqual(manager.status(for: chrome), .deviceMissing(deviceUID: "elgato"))
+        for _ in 0..<2 {
+            scheduler.advance(by: 60)
+            change(devices: [monitor, elgato, speakers], defaultUID: "monitor")
+            XCTAssertEqual(system.defaultUID, "elgato")
+            // macOS falls back to some other output when the default one goes away.
+            scheduler.advance(by: 60)
+            change(devices: [monitor, speakers], defaultUID: "speakers")
+            XCTAssertEqual(system.defaultUID, "monitor")
+            XCTAssertNil(store.stored.displacedDefaultUID)
+        }
+    }
+
+    func testTheLatestChoiceWinsAndTheOtherAppSaysWhy() {
+        let manager = makeManager()
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        manager.setOutput(app: music, deviceUID: "monitor")
+
+        XCTAssertEqual(manager.displaysInUse.map(\.uid), ["monitor"])
+        XCTAssertEqual(system.defaultUID, "monitor")
+        XCTAssertEqual(manager.status(for: chrome), .displayBusy(deviceUID: "elgato", playingUID: "monitor"))
+        XCTAssertTrue(factory.running.isEmpty)
+
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        XCTAssertEqual(system.defaultUID, "elgato")
+        XCTAssertEqual(manager.status(for: music), .displayBusy(deviceUID: "monitor", playingUID: "elgato"))
+        XCTAssertEqual(manager.status(for: chrome), .routed(deviceUID: "elgato"))
+    }
+
+    func testChoosingADefaultOutputInMacOSIsRespected() {
+        let manager = makeManager()
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        scheduler.advance(by: 60)
+
+        change(devices: system.devices, defaultUID: "monitor")
+        XCTAssertEqual(system.defaultUID, "monitor", "not taken back")
+        XCTAssertEqual(manager.displaysInUse.map(\.uid), ["monitor"])
+
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        scheduler.advance(by: 60)
+        change(devices: system.devices, defaultUID: "speakers")
+        XCTAssertEqual(system.defaultUID, "speakers")
+        XCTAssertNil(store.stored.displacedDefaultUID)
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["elgato"])
+    }
+
+    /// Core Audio may still report the old default for a moment after this app changed it.
+    func testLateNotificationIsNotTakenForAChoice() {
+        let manager = makeManager()
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        change(devices: system.devices, defaultUID: "monitor")
+        XCTAssertEqual(system.defaultUID, "elgato")
+        XCTAssertEqual(store.stored.preferredDisplayUID, "elgato")
+        XCTAssertEqual(store.stored.displacedDefaultUID, "monitor")
+        XCTAssertEqual(manager.displaysInUse.map(\.uid), ["elgato"])
+    }
+
+    func testQuitRestoresTheDefaultAndARelaunchAfterACrashDoesToo() {
+        var manager = makeManager()
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        manager.restoreDefaultOutput()
+        XCTAssertEqual(system.defaultUID, "monitor")
+        XCTAssertNil(store.stored.displacedDefaultUID)
+
+        store.stored = AppRoutingSettings()
+        store.stored.displacedDefaultUID = "monitor"
+        system.defaultUID = "elgato"
+        manager = makeManager()
+        XCTAssertEqual(system.defaultUID, "monitor")
+        XCTAssertNil(store.stored.displacedDefaultUID)
+        XCTAssertEqual(manager.displaysInUse.map(\.uid), ["monitor"])
+    }
+
+    func testNothingIsHeldBackWhereDisplaysCanPlayTogether() {
+        let manager = makeManager(onlyOne: false)
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        XCTAssertEqual(system.defaultChanges, [])
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["elgato"])
+        XCTAssertEqual(Set(manager.displaysInUse.map(\.uid)), ["elgato", "monitor"])
+    }
+
+    func testRecoveredDisplayRestartsWhatHadFailedOnIt() {
+        store.stored = AppRoutingSettings(routes: [chrome: "monitor"], softwareVolume: 50, appVolumes: [chrome: AppVolume(volume: 80)])
+        factory.failingDeviceUIDs = ["monitor"]
+        factory.failVolumeRoute = true
+        let manager = makeManager()
+        XCTAssertNotNil(manager.failure(for: chrome))
+
+        factory.failingDeviceUIDs = []
+        factory.failVolumeRoute = false
+        manager.displayRecovered(uid: "monitor")
+
+        XCTAssertNil(manager.failure(for: chrome))
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["monitor"])
+        XCTAssertEqual(manager.softwareVolumeState, .on(deviceUID: "monitor"))
+    }
+
+    func testOldSettingsStillLoad() throws {
+        let old = try JSONDecoder().decode(AppRoutingSettings.self, from: Data(#"{"routes":{"a":"b"}}"#.utf8))
+        XCTAssertNil(old.preferredDisplayUID)
+        XCTAssertNil(old.displacedDefaultUID)
+    }
+}

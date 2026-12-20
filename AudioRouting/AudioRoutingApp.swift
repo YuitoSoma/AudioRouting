@@ -40,6 +40,7 @@ final class AppModel {
     let loginItem = LoginItemController(service: MainAppLoginItemService())
     /// Lets MacRemoteViewer (over SSH) read and change the routes; see RemoteControl.
     private var remoteControl: RemoteControl?
+    private var displayKeeper: DisplayAudioKeeper?
     private(set) var inactiveReason = ""
     private var restartObservation: AudioObservation?
     private var permissionTimer: Timer?
@@ -75,7 +76,8 @@ final class AppModel {
             factory: ProcessRouterFactory(),
             permission: TCCAudioCapturePermission(),
             store: UserDefaultsSettingsStore(),
-            scheduler: scheduler
+            scheduler: scheduler,
+            onlyOneDisplayPlays: DisplayAudioPolicy.onlyOneDisplayPlays
         )
         self.routingManager = routingManager
         let overlay = VolumeOverlay(scheduler: scheduler)
@@ -90,6 +92,15 @@ final class AppModel {
         routingManager.reconcile()
         updatePermissionPolling(routingManager.permissionStatus)
 
+        let displayKeeper = DisplayAudioKeeper(
+            displays: { [routingManager] in routingManager.displaysInUse },
+            hardware: DCPDisplayAudioHardware(), scheduler: scheduler,
+            onRecovered: { [routingManager] in routingManager.displayRecovered(uid: $0) }
+        )
+        displayKeeper.start()
+        self.displayKeeper = displayKeeper
+        routingManager.onDeviceSetChange = { [weak displayKeeper] in displayKeeper?.devicesChanged() }
+
         let remote = RemoteControl(router: routingManager)
         remote.start()
         remoteControl = remote
@@ -97,9 +108,11 @@ final class AppModel {
         restartObservation = system.observeServiceRestart { [routingManager] in
             routingManager.audioServiceRestarted()
         }
-        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager, remote, volumeKeys] in
+        observe(NotificationCenter.default, NSApplication.willTerminateNotification) { [routingManager, remote, volumeKeys, displayKeeper] in
+            displayKeeper.stop()
             volumeKeys.stop()
             remote.stop()
+            routingManager.restoreDefaultOutput()
             routingManager.stopAll()
             ProcessRouter.waitForTeardowns(timeout: 2)
         }

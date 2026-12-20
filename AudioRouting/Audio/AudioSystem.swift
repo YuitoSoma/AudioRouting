@@ -8,6 +8,8 @@ struct AudioOutputDevice: Identifiable, Hashable, Sendable {
     let name: String
     /// False for outputs whose volume macOS cannot change (HDMI, DisplayPort).
     var hasVolumeControl = true
+    /// Connected by HDMI or DisplayPort (see DisplayAudioPolicy).
+    var isDisplay = false
 
     var id: String { uid }
 
@@ -91,6 +93,8 @@ final class AudioObservation {
 protocol AudioSystem: AnyObject {
     func outputDevices() -> [AudioOutputDevice]
     func defaultOutputDeviceUID() -> String?
+    /// Changes the Mac's own default output. False if Core Audio refused.
+    func setDefaultOutputDevice(_ device: AudioOutputDevice) -> Bool
     func audioProcesses() -> [AudioProcess]
 
     /// Device added/removed or the system default output changed.

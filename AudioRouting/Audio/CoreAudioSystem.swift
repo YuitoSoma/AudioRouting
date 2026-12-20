@@ -29,7 +29,7 @@ final class CoreAudioSystem: AudioSystem {
                   !uid.hasPrefix(AudioRoutingConstants.aggregateUIDPrefix)
             else { return nil }
             let name = (try? CoreAudioProperty.string(id, kAudioObjectPropertyName)) ?? uid
-            return AudioOutputDevice(objectID: id, uid: uid, name: name, hasVolumeControl: hasVolumeControl(id))
+            return AudioOutputDevice(objectID: id, uid: uid, name: name, hasVolumeControl: hasVolumeControl(id), isDisplay: isDisplay(id))
         }
     }
 
@@ -39,6 +39,16 @@ final class CoreAudioSystem: AudioSystem {
             initial: AudioObjectID(kAudioObjectUnknown)
         ), id != kAudioObjectUnknown else { return nil }
         return try? CoreAudioProperty.string(id, kAudioDevicePropertyDeviceUID)
+    }
+
+    func setDefaultOutputDevice(_ device: AudioOutputDevice) -> Bool {
+        var id = device.objectID
+        var address = CoreAudioProperty.address(kAudioHardwarePropertyDefaultOutputDevice)
+        let status = AudioObjectSetPropertyData(
+            CoreAudioProperty.systemObject, &address, 0, nil, UInt32(MemoryLayout<AudioObjectID>.size), &id
+        )
+        if status != noErr { logger.error("set default output: \(CoreAudioError.statusCode(status), privacy: .public)") }
+        return status == noErr
     }
 
     func audioProcesses() -> [AudioProcess] {
@@ -108,6 +118,11 @@ final class CoreAudioSystem: AudioSystem {
         var isSettable = DarwinBoolean(false)
         return AudioObjectHasProperty(device, &address)
             && AudioObjectIsPropertySettable(device, &address, &isSettable) == noErr && isSettable.boolValue
+    }
+
+    private func isDisplay(_ device: AudioObjectID) -> Bool {
+        let transport: UInt32 = (try? CoreAudioProperty.value(device, kAudioDevicePropertyTransportType, initial: 0)) ?? 0
+        return transport == kAudioDeviceTransportTypeHDMI || transport == kAudioDeviceTransportTypeDisplayPort
     }
 
     private func hasOutputStreams(_ device: AudioObjectID) -> Bool {

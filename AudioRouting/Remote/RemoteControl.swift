@@ -216,6 +216,7 @@ final class RemoteControl {
         case .systemDefault: return ("default", nil)
         case .routed: return ("routed", nil)
         case .deviceMissing: return ("deviceMissing", nil)
+        case .displayBusy: return ("displayBusy", "ほかのディスプレイで再生中です（macOS では同時に 1 台しか鳴りません）")
         case .failed(_, let message): return ("failed", message)
         case .needsPermission: return ("needsPermission", nil)
         }

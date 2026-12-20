@@ -40,6 +40,8 @@ enum AppRouteStatus: Equatable, Sendable {
     case routed(deviceUID: String)
     /// The saved device is not connected; the app plays through the default output until it returns.
     case deviceMissing(deviceUID: String)
+    /// Another display is playing and only one can; the app plays through the default output.
+    case displayBusy(deviceUID: String, playingUID: String)
     case failed(deviceUID: String, message: String)
     case needsPermission(deviceUID: String)
 }
@@ -92,9 +94,14 @@ final class RoutingManager {
     private(set) var failedRoutes: [String: RouteFailure] = [:]
     /// The Mac-wide software volume route (see SoftwareVolume).
     private(set) var softwareVolumeState: SoftwareVolumeState = .off
+    /// The display that plays when only one can; nil when none is wanted.
+    private(set) var playingDisplayUID: String?
 
     /// Called when `permissionStatus` changes (to start/stop polling for it).
     @ObservationIgnored var onPermissionStatusChange: (@MainActor (AudioCapturePermissionStatus) -> Void)?
+
+    /// Called when devices were added, removed or reconnected.
+    @ObservationIgnored var onDeviceSetChange: (@MainActor () -> Void)?
 
     @ObservationIgnored let deviceMonitor: AudioDeviceMonitor
     @ObservationIgnored let processMonitor: AudioProcessMonitor
@@ -102,6 +109,10 @@ final class RoutingManager {
     @ObservationIgnored private let permission: AudioCapturePermission
     @ObservationIgnored private let store: SettingsStore
     @ObservationIgnored private let scheduler: Scheduler
+    @ObservationIgnored private let onlyOneDisplayPlays: Bool
+    @ObservationIgnored private var lastDefaultUID: String?
+    /// When the set of devices last changed, or this app changed the default output.
+    @ObservationIgnored private var lastSystemChange: TimeInterval = -.infinity
     @ObservationIgnored private var routers: [String: ActiveAudioRoute] = [:]
     /// Identifies the router instance an interruption callback belongs to.
     @ObservationIgnored private var routerTokens: [String: UUID] = [:]
@@ -131,7 +142,8 @@ final class RoutingManager {
         factory: AudioRouteFactory,
         permission: AudioCapturePermission,
         store: SettingsStore,
-        scheduler: Scheduler = MainQueueScheduler.shared
+        scheduler: Scheduler = MainQueueScheduler.shared,
+        onlyOneDisplayPlays: Bool = false
     ) {
         self.deviceMonitor = deviceMonitor
         self.processMonitor = processMonitor
@@ -139,6 +151,7 @@ final class RoutingManager {
         self.permission = permission
         self.store = store
         self.scheduler = scheduler
+        self.onlyOneDisplayPlays = onlyOneDisplayPlays
         settings = store.load()
         permissionStatus = permission.status
 
@@ -146,6 +159,7 @@ final class RoutingManager {
         processMonitor.onChange = { [weak self] in self?.reconcile() }
         rememberDeviceNames()
         deviceObjectIDs = currentDeviceObjectIDs()
+        lastDefaultUID = deviceMonitor.defaultOutputUID
     }
 
     // MARK: Settings
@@ -161,8 +175,9 @@ final class RoutingManager {
             return
         }
         settings.routes[bundleID] = deviceUID
-        if let name = deviceMonitor.device(uid: deviceUID)?.name {
-            settings.deviceNames[deviceUID] = name
+        if let device = deviceMonitor.device(uid: deviceUID) {
+            settings.deviceNames[deviceUID] = device.name
+            if device.isDisplay { settings.preferredDisplayUID = deviceUID }
         }
         settings.pruneDeviceNames()
         store.save(settings)
@@ -260,6 +275,11 @@ final class RoutingManager {
         let current = currentDeviceObjectIDs()
         // Unplugged and plugged in again before the change was read: same UID, new object. Routes
         // to the old object are dead, and earlier failures no longer count.
+        if current != deviceObjectIDs {
+            lastSystemChange = scheduler.now
+            onDeviceSetChange?()
+        }
+        noticeDefaultOutputChoice()
         let reconnected = Set(current.filter { uid, id in deviceObjectIDs[uid].map { $0 != id } ?? false }.keys)
         deviceObjectIDs = current
         for (bundleID, failure) in failedRoutes where reconnected.contains(failure.route.deviceUID) {
@@ -297,12 +317,13 @@ final class RoutingManager {
     /// route is stopped only once its replacement runs.
     func reconcile(rebuilding rebuildUIDs: Set<String> = []) {
         updatePermissionStatus()
+        let busyDisplays = chooseDisplay()
         let desired: [String: DesiredRoute]
         if permissionStatus == .authorized {
             desired = RoutingPlanner.desiredRoutes(
                 settings: settings,
                 apps: processMonitor.apps,
-                connectedDeviceUIDs: deviceMonitor.deviceUIDs,
+                connectedDeviceUIDs: deviceMonitor.deviceUIDs.subtracting(busyDisplays),
                 defaultOutputUID: deviceMonitor.defaultOutputUID
             )
         } else {
@@ -336,6 +357,84 @@ final class RoutingManager {
             startRouter(route)
         }
         reconcileVolumeRoute(rebuild: deviceMonitor.defaultOutputUID.map(rebuildUIDs.contains) ?? false)
+    }
+
+    // MARK: Displays
+
+    /// How long after devices come or go a new default output is macOS's doing, not the user's.
+    static let defaultOutputSettleTime: TimeInterval = 5
+
+    /// The displays that should be able to play now, for DisplayAudioKeeper.
+    var displaysInUse: [AudioOutputDevice] {
+        if onlyOneDisplayPlays { return playingDisplayUID.flatMap(deviceMonitor.device(uid:)).map { [$0] } ?? [] }
+        let wanted = Set(activeRoutes.values.map(\.deviceUID)).union(failedRoutes.values.map(\.route.deviceUID))
+            .union([deviceMonitor.defaultOutputUID].compactMap { $0 })
+        return deviceMonitor.devices.filter { $0.isDisplay && wanted.contains($0.uid) }
+    }
+
+    /// A display's audio runs again: start what had failed on it.
+    func displayRecovered(uid: String) {
+        for (bundleID, failure) in failedRoutes where failure.route.deviceUID == uid {
+            clearFailure(bundleID)
+        }
+        if volumeFailedDeviceUID == uid { clearVolumeFailure() }
+        reconcile()
+    }
+
+    /// Puts the user's default output back (on quit).
+    func restoreDefaultOutput() {
+        guard let uid = settings.displacedDefaultUID, let device = deviceMonitor.device(uid: uid) else { return }
+        changeDefaultOutput(to: device, displacing: nil)
+    }
+
+    /// The user picked another default output in macOS: it counts as their latest choice.
+    private func noticeDefaultOutputChoice() {
+        let uid = deviceMonitor.defaultOutputUID
+        defer { lastDefaultUID = uid }
+        guard uid != lastDefaultUID, let uid, scheduler.now - lastSystemChange >= Self.defaultOutputSettleTime else { return }
+        var updated = settings
+        updated.displacedDefaultUID = nil
+        if deviceMonitor.device(uid: uid)?.isDisplay == true { updated.preferredDisplayUID = uid }
+        guard updated != settings else { return }
+        settings = updated
+        store.save(settings)
+    }
+
+    /// Decides which display plays and returns the ones that cannot. An app only produces sound
+    /// while its own output (the default one) runs, so when the default output is a display that
+    /// has to be silent, the playing display stands in as the default until it is no longer needed.
+    private func chooseDisplay() -> Set<String> {
+        guard onlyOneDisplayPlays else { return [] }
+        let devices = deviceMonitor.devices
+        let displays = Set(devices.filter(\.isDisplay).map(\.uid))
+        let displaced = settings.displacedDefaultUID.flatMap(deviceMonitor.device(uid:))
+        let running = processMonitor.apps.filter { !$0.processes.isEmpty }.map(\.bundleID)
+        let winner = DisplayAudioPolicy.winner(
+            displays: displays, defaultUID: displaced?.uid ?? deviceMonitor.defaultOutputUID,
+            routeTargets: permissionStatus == .authorized ? Set(running.compactMap { settings.routes[$0] }) : [],
+            preferred: settings.preferredDisplayUID
+        )
+        if winner != playingDisplayUID { playingDisplayUID = winner }
+        let busy = winner.map { displays.subtracting([$0]) } ?? []
+        if let displaced, !busy.contains(displaced.uid) {
+            changeDefaultOutput(to: displaced, displacing: nil)
+        } else if let current = deviceMonitor.defaultOutputUID, busy.contains(current),
+                  let device = winner.flatMap(deviceMonitor.device(uid:)) {
+            changeDefaultOutput(to: device, displacing: displaced?.uid ?? current)
+        }
+        return busy
+    }
+
+    private func changeDefaultOutput(to device: AudioOutputDevice, displacing displaced: String?) {
+        if device.uid != deviceMonitor.defaultOutputUID {
+            guard deviceMonitor.setDefaultOutput(device) else { return }
+            logger.notice("default output -> \(device.name, privacy: .public)\(displaced == nil ? "" : " (standing in)", privacy: .public)")
+            lastSystemChange = scheduler.now
+            lastDefaultUID = device.uid
+        }
+        guard settings.displacedDefaultUID != displaced else { return }
+        settings.displacedDefaultUID = displaced
+        store.save(settings)
     }
 
     /// Keeps the software volume route in line with the setting, the default output and the
@@ -512,6 +611,9 @@ final class RoutingManager {
         }
         if permissionStatus != .authorized {
             return .needsPermission(deviceUID: deviceUID)
+        }
+        if let playing = playingDisplayUID, playing != deviceUID, deviceMonitor.device(uid: deviceUID)?.isDisplay == true {
+            return .displayBusy(deviceUID: deviceUID, playingUID: playing)
         }
         // Running app whose saved device is the current default, or app not running.
         return .routed(deviceUID: deviceUID)
