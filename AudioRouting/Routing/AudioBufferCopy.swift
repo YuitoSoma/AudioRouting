@@ -129,6 +129,18 @@ enum AudioBufferCopy {
         }
     }
 
+    /// Whether the tap's buffers hold anything but digital silence. Real-time safe.
+    static func hasSound(_ list: UnsafePointer<AudioBufferList>, skipInputBuffers: Int) -> Bool {
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
+        for index in skipInputBuffers..<max(skipInputBuffers, buffers.count) {
+            guard let data = buffers[index].mData?.assumingMemoryBound(to: Float32.self) else { continue }
+            var peak: Float32 = 0
+            vDSP_maxmgv(data, 1, &peak, vDSP_Length(Int(buffers[index].mDataByteSize) / MemoryLayout<Float32>.size))
+            if peak > 0 { return true }
+        }
+        return false
+    }
+
     /// Highest absolute Float32 sample across all buffers. Real-time safe.
     static func peak(of list: UnsafeMutablePointer<AudioBufferList>) -> Float32 {
         var peak: Float32 = 0

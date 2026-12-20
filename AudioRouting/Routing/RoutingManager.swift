@@ -22,14 +22,14 @@ protocol AudioRouteFactory {
     /// `onInterrupted` is called if the route's IO stops on its own after it started.
     /// `gain` is the Mac-wide software volume times the app's own volume.
     func startRoute(
-        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute
 
     /// Starts the software volume route: every process except `processObjectIDs` (and
     /// AudioRouting itself), scaled by `gain`, to `device`. `updateProcesses` changes the exclusions.
     func startVolumeRoute(
-        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute
 }
@@ -113,6 +113,7 @@ final class RoutingManager {
     @ObservationIgnored private let scheduler: Scheduler
     @ObservationIgnored private let onlyOneDisplayPlays: Bool
     @ObservationIgnored private var lastDefaultUID: String?
+    @ObservationIgnored private var defaultSwitch: (uid: String, time: TimeInterval)?
     @ObservationIgnored private var linkRestarts: [String: TimeInterval] = [:]
     @ObservationIgnored private var heldDisplays: [String: ScheduledTask] = [:]
     /// When the set of devices last changed, or this app changed the default output.
@@ -351,9 +352,8 @@ final class RoutingManager {
             plan.update.removeAll { rebuildUIDs.contains($0.deviceUID) }
         }
 
-        for route in plan.destroy {
-            stopRouter(bundleID: route.bundleID)
-        }
+        // Stopped last: until the volume route covers the app, it would play at full volume.
+        let leaving = plan.destroy.compactMap { forgetRouter(bundleID: $0.bundleID) }
         for route in plan.update {
             updateRouter(route)
         }
@@ -361,6 +361,7 @@ final class RoutingManager {
             startRouter(route)
         }
         reconcileVolumeRoute(rebuild: deviceMonitor.defaultOutputUID.map(rebuildUIDs.contains) ?? false)
+        leaving.forEach { $0.stop() }
     }
 
     // MARK: Displays
@@ -401,6 +402,18 @@ final class RoutingManager {
         holdRoutes(to: uid, for: Self.linkSettleTime)
     }
 
+    /// A display that just got its audio link needs a moment to lock on to the signal. Routes to it
+    /// stay silent for this long; the app needs about as long to move its sound there.
+    static let displaySettleTime: TimeInterval = 0.3
+    /// For this long after the switch, a route to the display counts as part of the switch.
+    static let displaySwitchTime: TimeInterval = 1
+
+    private func settleTime(for device: AudioOutputDevice) -> TimeInterval {
+        guard device.isDisplay else { return 0 }
+        let switched = defaultSwitch.map { $0.uid == device.uid && scheduler.now - $0.time < Self.displaySwitchTime } ?? false
+        return switched || isRestarting(device.uid) ? Self.displaySettleTime : 0
+    }
+
     private func holdRoutes(to uid: String, for time: TimeInterval) {
         heldDisplays[uid]?.cancel()
         heldDisplays[uid] = scheduler.schedule(after: time) { [weak self] in
@@ -431,6 +444,7 @@ final class RoutingManager {
     /// The user picked another default output in macOS: it counts as their latest choice.
     private func noticeDefaultOutputChoice() {
         let uid = deviceMonitor.defaultOutputUID
+        if uid != lastDefaultUID, let uid { defaultSwitch = (uid, scheduler.now) }
         defer { lastDefaultUID = uid }
         guard uid != lastDefaultUID, let uid, scheduler.now - lastSystemChange >= Self.defaultOutputSettleTime else { return }
         var updated = settings
@@ -468,11 +482,14 @@ final class RoutingManager {
 
     private func changeDefaultOutput(to device: AudioOutputDevice, displacing displaced: String?) {
         if device.uid != deviceMonitor.defaultOutputUID {
+            // Fades out while the display is prepared, instead of breaking off when the apps move.
+            if volumeRouteDeviceUID != device.uid { volumeRoute?.setGain(0) }
             if device.isDisplay { prepareDisplay?(device) }
             guard deviceMonitor.setDefaultOutput(device) else { return }
             logger.notice("default output -> \(device.name, privacy: .public)\(displaced == nil ? "" : " (standing in)", privacy: .public)")
             lastSystemChange = scheduler.now
             lastDefaultUID = device.uid
+            defaultSwitch = (device.uid, scheduler.now)
         }
         guard settings.displacedDefaultUID != displaced else { return }
         settings.displacedDefaultUID = displaced
@@ -530,9 +547,10 @@ final class RoutingManager {
     /// plays at full volume in between.
     private func startVolumeRoute(device: AudioOutputDevice, excluded: [AudioObjectID], gain: Float32) {
         let token = UUID()
+        if volumeRouteDeviceUID != device.uid { volumeRoute?.setGain(0) }
         do {
             let route = try factory.startVolumeRoute(
-                excluding: excluded, device: device, gain: gain,
+                excluding: excluded, device: device, gain: gain, settleTime: settleTime(for: device),
                 onInterrupted: { [weak self] in self?.volumeRouteInterrupted(token: token) }
             )
             volumeRoute?.stop()
@@ -696,9 +714,11 @@ final class RoutingManager {
         let bundleID = route.bundleID
         guard let device = deviceMonitor.device(uid: route.deviceUID) else { return }
         let token = UUID()
+        if let old = activeRoutes[bundleID], old.deviceUID != device.uid { routers[bundleID]?.setGain(0) }
         do {
             let router = try factory.startRoute(
                 bundleID: bundleID, processObjectIDs: route.processObjectIDs, device: device, gain: gain(for: bundleID),
+                settleTime: settleTime(for: device),
                 onInterrupted: { [weak self] in self?.routeInterrupted(bundleID: bundleID, token: token) }
             )
             routers.removeValue(forKey: bundleID)?.stop()
@@ -730,10 +750,15 @@ final class RoutingManager {
     }
 
     private func stopRouter(bundleID: String) {
-        routers.removeValue(forKey: bundleID)?.stop()
+        forgetRouter(bundleID: bundleID)?.stop()
+    }
+
+    private func forgetRouter(bundleID: String) -> ActiveAudioRoute? {
+        defer { routeStartTimes[bundleID] = nil }
+        let router = routers.removeValue(forKey: bundleID)
         routerTokens[bundleID] = nil
-        routeStartTimes[bundleID] = nil
         activeRoutes[bundleID] = nil
+        return router
     }
 
     private func routeInterrupted(bundleID: String, token: UUID) {

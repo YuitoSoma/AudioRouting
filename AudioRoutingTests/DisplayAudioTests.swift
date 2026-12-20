@@ -149,6 +149,20 @@ final class DisplayAudioKeeperTests: XCTestCase {
         XCTAssertEqual(Array(hardware.restarts.dropFirst(before)), ["monitor"])
     }
 
+    /// Both moved since the last check, but only one is still open: it took the link, and the other
+    /// one is prepared once, not twice.
+    func testDisplayThatStoppedDuringASwitchIsPreparedOnce() {
+        makeCompeting()
+        run(3, moving: true)
+        let before = hardware.restarts.count
+        hardware.set("monitor", running: false, count: 1000)
+        hardware.set("elgato", running: true, count: 1000)
+        run(1)
+        hardware.set("elgato", running: true, count: 1004)
+        run(1)
+        XCTAssertEqual(hardware.restarts.dropFirst(before).filter { $0 == "monitor" }.count, 1)
+    }
+
     func testDeviceChangePreparesIdleDisplaysBeforeGoingOn() {
         makeCompeting()
         keeper.devicesChanged()
@@ -458,6 +472,41 @@ final class OneDisplayTests: XCTestCase {
         XCTAssertNil(manager.failure(for: chrome), "it ran for a while")
         factory.running.first?.interrupt()
         XCTAssertNotNil(manager.failure(for: chrome))
+    }
+
+    /// Moving the sound to another display: out with a fade, in once the display has settled.
+    func testSwitchingDisplaysFadesOutAndLetsTheNewOneSettle() throws {
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        let manager = makeManager()
+        let old = try XCTUnwrap(factory.runningVolume.first)
+        XCTAssertEqual(old.settleTime, 0, "the display was playing already")
+        var mutedBeforePreparing: Bool?
+        manager.prepareDisplay = { _ in mutedBeforePreparing = old.gain == 0 }
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        XCTAssertEqual(mutedBeforePreparing, true)
+        XCTAssertTrue(old.isStopped)
+        let new = try XCTUnwrap(factory.runningVolume.first)
+        XCTAssertEqual(new.deviceUID, "elgato")
+        XCTAssertEqual(new.gain, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(new.settleTime, RoutingManager.displaySettleTime)
+
+        // Later routes to the display that plays join without a gap.
+        scheduler.advance(by: RoutingManager.displaySwitchTime)
+        manager.setAppVolume(app: chrome, 80)
+        XCTAssertEqual(try XCTUnwrap(factory.running.first).settleTime, 0)
+    }
+
+    func testChoosingADisplayInMacOSLetsItSettleToo() throws {
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        let manager = makeManager()
+        scheduler.advance(by: 10)
+        system.defaultUID = "elgato"
+        system.notifyDevices()
+        _ = manager
+        let new = try XCTUnwrap(factory.runningVolume.first)
+        XCTAssertEqual(new.deviceUID, "elgato")
+        XCTAssertEqual(new.settleTime, RoutingManager.displaySettleTime)
+        XCTAssertTrue(factory.events.contains("mute \(SoftwareVolume.routeName) monitor"))
     }
 
     func testOtherOutputsAreNotHeldBackAndAnUnfinishedRestartGivesUp() throws {

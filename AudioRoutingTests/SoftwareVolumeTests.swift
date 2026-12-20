@@ -275,6 +275,52 @@ final class SoftwareVolumeTests: XCTestCase {
         XCTAssertEqual(ramp.target, 1, "clamped")
     }
 
+    /// An app leaving its own route must be covered by the volume route before its own one goes.
+    func testAppLeavingItsRouteNeverPlaysAtFullVolume() {
+        store.stored = AppRoutingSettings(routes: ["com.spotify.client": "headphones"], softwareVolume: 50)
+        let manager = makeManager()
+        let own = factory.running[0]
+        var coveredBefore: Bool?
+        factory.onEvent = { [factory] event in
+            if event.hasPrefix("stop com.spotify") { coveredBefore = factory!.runningVolume.contains { $0.processObjectIDs.isEmpty } }
+        }
+        manager.revertToDefault(app: "com.spotify.client")
+        XCTAssertTrue(own.isStopped)
+        XCTAssertEqual(coveredBefore, true)
+    }
+
+    func testNewRouteSettlesThenFadesInFromTheFirstSound() {
+        let ramp = GainRamp(0.5, start: StartFade(settleFrames: 1000, waitFrames: 5000, fadeFrames: 1000))
+        for _ in 0..<2 { XCTAssertEqual(ramp.next(frames: 500, hasSound: true).to, 0, "settling") }
+        XCTAssertEqual(ramp.next(frames: 500, hasSound: false).to, 0, "nothing to fade yet")
+        XCTAssertTrue(ramp.isSilent)
+        let first = ramp.next(frames: 500, hasSound: true)
+        XCTAssertEqual(first.from, 0)
+        XCTAssertEqual(first.to, 0.25)
+        let second = ramp.next(frames: 500, hasSound: false)
+        XCTAssertEqual(second.from, 0.25)
+        XCTAssertEqual(second.to, 0.5, "a quiet moment does not stop the fade")
+        XCTAssertEqual(ramp.next(frames: 500, hasSound: false).from, 0.5)
+    }
+
+    func testSoundThatStartsMuchLaterIsNotFaded() {
+        let ramp = GainRamp(1, start: StartFade(settleFrames: 0, waitFrames: 1000, fadeFrames: 1000))
+        for _ in 0..<2 { _ = ramp.next(frames: 500, hasSound: false) }
+        let next = ramp.next(frames: 500, hasSound: true)
+        XCTAssertEqual(next.from, 1)
+        XCTAssertEqual(next.to, 1)
+    }
+
+    func testRampIsSilentOnlyAfterAWholeSilentCycle() {
+        let ramp = GainRamp(1)
+        _ = ramp.next()
+        ramp.set(0)
+        XCTAssertEqual(ramp.next().to, 0)
+        XCTAssertFalse(ramp.isSilent, "this cycle still fades out")
+        _ = ramp.next()
+        XCTAssertTrue(ramp.isSilent)
+    }
+
     func testApplyGainRampsAcrossFrames() {
         let frames = 4
         let samples = UnsafeMutablePointer<Float32>.allocate(capacity: frames * 2)

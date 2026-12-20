@@ -78,6 +78,7 @@ final class RoutingManagerTests: XCTestCase {
 
         XCTAssertEqual(factory.events, [
             "start com.spotify.client headphones",
+            "mute com.spotify.client headphones",
             "start com.spotify.client hdmi",
             "stop com.spotify.client headphones",
         ])

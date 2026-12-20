@@ -64,13 +64,15 @@ final class ProcessRouter: ActiveAudioRoute {
         target: TapTarget,
         device: AudioOutputDevice,
         gain: Float32 = 1,
+        settleTime: TimeInterval = 0,
         metering: Bool = false,
         onInterrupted: (@MainActor () -> Void)? = nil
     ) throws {
         self.bundleID = bundleID
         self.target = target
         deviceUID = device.uid
-        self.gain = GainRamp(gain)
+        let rate = (try? CoreAudioProperty.value(device.objectID, kAudioDevicePropertyNominalSampleRate, initial: Float64(0))) ?? 0
+        self.gain = GainRamp(gain, start: StartFade(settleTime: settleTime, sampleRate: rate > 0 ? rate : 48000))
         meter = metering ? PeakMeter() : nil
         self.onInterrupted = onInterrupted
         do {
@@ -270,6 +272,7 @@ final class ProcessRouter: ActiveAudioRoute {
         let tapID: AudioObjectID
         let tapUID: String
         let ioProcID: AudioDeviceIOProcID?
+        let gain: GainRamp
         let log: OSAllocatedUnfairLock<[CoreAudioError]>
     }
 
@@ -287,15 +290,20 @@ final class ProcessRouter: ActiveAudioRoute {
         teardownGroup.wait(timeout: .now() + timeout) == .success
     }
 
-    /// Safe to call more than once. Returns at once; the Core Audio objects go away shortly after.
+    /// The fade-out takes one or two IO cycles (about 10 ms each); never wait longer than this.
+    nonisolated private static let fadeOutTimeout: TimeInterval = 0.06
+
+    /// Safe to call more than once. Returns at once; the sound fades out, so it does not break off
+    /// with a click, and the Core Audio objects go away shortly after.
     func stop() {
         pendingHealthCheck?.cancel()
         pendingHealthCheck = nil
         healthObservations.forEach { $0.invalidate() }
         healthObservations = []
         guard aggregateID != kAudioObjectUnknown || tapCreated else { return }
+        gain.set(0)
         let work = Teardown(name: bundleID, aggregateID: aggregateID, tapID: tapID,
-                            tapUID: tapUUID.uuidString, ioProcID: ioProcID, log: teardownLog)
+                            tapUID: tapUUID.uuidString, ioProcID: ioProcID, gain: gain, log: teardownLog)
         ioProcID = nil
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         tapID = AudioObjectID(kAudioObjectUnknown)
@@ -312,6 +320,8 @@ final class ProcessRouter: ActiveAudioRoute {
             logger.error("\(work.name, privacy: .public): \(error, privacy: .public)")
         }
         if let ioProcID = work.ioProcID {
+            let deadline = ContinuousClock.now + .seconds(fadeOutTimeout)
+            while work.gain.hasRun, !work.gain.isSilent, ContinuousClock.now < deadline { usleep(2_000) }
             record("AudioDeviceStop") { AudioDeviceStop(work.aggregateID, ioProcID) }
             record("AudioDeviceDestroyIOProcID") { AudioDeviceDestroyIOProcID(work.aggregateID, ioProcID) }
         }
@@ -352,7 +362,9 @@ final class ProcessRouter: ActiveAudioRoute {
     nonisolated static func makeIOBlock(tapStreamCount: Int, stereo: StereoPair, gain: GainRamp = GainRamp(), meter: PeakMeter?) -> AudioDeviceIOBlock {
         { _, input, _, output, _ in
             let skip = max(0, Int(input.pointee.mNumberBuffers) - tapStreamCount)
-            let (from, to) = gain.next()
+            let buffers = UnsafeMutableAudioBufferListPointer(output)
+            let frames = buffers.first.map { Int($0.mDataByteSize) / (MemoryLayout<Float32>.size * max(Int($0.mNumberChannels), 1)) } ?? 0
+            let (from, to) = gain.next(frames: frames, hasSound: AudioBufferCopy.hasSound(input, skipInputBuffers: skip))
             AudioBufferCopy.render(from: input, to: output, skipInputBuffers: skip, stereo: stereo, gainFrom: from, gainTo: to)
             if let meter {
                 meter.record(AudioBufferCopy.peak(of: output))
@@ -435,20 +447,66 @@ final class ProcessRouter: ActiveAudioRoute {
     }
 }
 
+/// How a new route comes in: silent while the output settles, then a short fade starting with the
+/// first sound. Without it the sound starts in the middle of a wave, and a display whose audio
+/// link was just set up may not have locked on to the signal yet.
+struct StartFade: Equatable, Sendable {
+    static let fadeTime: TimeInterval = 0.03
+    /// Sound that starts later than this after the route did is the app's own start; it is not touched.
+    static let waitTime: TimeInterval = 2
+
+    static let none = StartFade(settleFrames: 0, waitFrames: 0, fadeFrames: 0)
+
+    var settleFrames: Int
+    var waitFrames: Int
+    let fadeFrames: Int
+    private(set) var fadedFrames = 0
+
+    init(settleFrames: Int, waitFrames: Int, fadeFrames: Int) {
+        self.settleFrames = settleFrames
+        self.waitFrames = waitFrames
+        self.fadeFrames = fadeFrames
+    }
+
+    init(settleTime: TimeInterval, sampleRate: Double) {
+        self.init(settleFrames: Int(settleTime * sampleRate), waitFrames: Int(Self.waitTime * sampleRate), fadeFrames: Int(Self.fadeTime * sampleRate))
+    }
+
+    var isDone: Bool { fadedFrames >= fadeFrames }
+
+    /// The share of the volume reached at the end of this IO cycle (0...1).
+    mutating func next(frames: Int, hasSound: () -> Bool) -> Float32 {
+        if settleFrames > 0 {
+            settleFrames -= frames
+            return 0
+        }
+        if fadedFrames == 0, waitFrames > 0, !hasSound() {
+            waitFrames -= frames
+            // Nothing played: no fade any more.
+            if waitFrames <= 0 { fadedFrames = fadeFrames }
+            return waitFrames <= 0 ? 1 : 0
+        }
+        fadedFrames = min(fadeFrames, fadedFrames + max(frames, 1))
+        return isDone ? 1 : Float32(fadedFrames) / Float32(fadeFrames)
+    }
+}
+
 /// A volume set from the main thread and applied on the real-time IO thread. Each IO cycle ramps
 /// from the last applied value to the current one, so a change does not click.
 final class GainRamp: Sendable {
     private struct State: Sendable {
         var target: Float32
         var applied: Float32
+        var start: StartFade
         var hasRun = false
+        var isSilent = false
     }
 
     private let state: OSAllocatedUnfairLock<State>
 
-    init(_ value: Float32 = 1) {
+    init(_ value: Float32 = 1, start: StartFade = .none) {
         let clamped = GainRamp.clamp(value)
-        state = OSAllocatedUnfairLock(initialState: State(target: clamped, applied: clamped))
+        state = OSAllocatedUnfairLock(initialState: State(target: clamped, applied: start.isDone ? clamped : 0, start: start))
     }
 
     var target: Float32 { state.withLock { $0.target } }
@@ -456,18 +514,24 @@ final class GainRamp: Sendable {
     /// Whether any IO cycle has run.
     var hasRun: Bool { state.withLock { $0.hasRun } }
 
+    /// Whether the last IO cycle was silent from beginning to end.
+    var isSilent: Bool { state.withLock { $0.isSilent } }
+
     func set(_ value: Float32) {
         let clamped = Self.clamp(value)
         state.withLock { $0.target = clamped }
     }
 
-    /// The gain at the start and at the end of this IO cycle. The lock is held only for a copy.
-    func next() -> (from: Float32, to: Float32) {
-        state.withLock { state in
+    /// The gain at the start and at the end of this IO cycle. The lock is held only for a copy
+    /// (and, until the route's first sound, a look at the input). `hasSound` is asked only then.
+    func next(frames: Int = 0, hasSound: @autoclosure () -> Bool = true) -> (from: Float32, to: Float32) {
+        state.withLockUnchecked { state in
             let from = state.applied
-            state.applied = state.target
+            let share = state.start.isDone ? 1 : state.start.next(frames: frames, hasSound: hasSound)
+            state.applied = state.target * share
             state.hasRun = true
-            return (from, state.target)
+            state.isSilent = from == 0 && state.applied == 0
+            return (from, state.applied)
         }
     }
 
@@ -496,18 +560,18 @@ final class PeakMeter: Sendable {
 @MainActor
 struct ProcessRouterFactory: AudioRouteFactory {
     func startRoute(
-        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute {
         try ProcessRouter(bundleID: bundleID, target: .processes(processObjectIDs), device: device,
-                          gain: gain, onInterrupted: onInterrupted)
+                          gain: gain, settleTime: settleTime, onInterrupted: onInterrupted)
     }
 
     func startVolumeRoute(
-        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute {
         try ProcessRouter(bundleID: SoftwareVolume.routeName, target: .allExcept(processObjectIDs), device: device,
-                          gain: gain, onInterrupted: onInterrupted)
+                          gain: gain, settleTime: settleTime, onInterrupted: onInterrupted)
     }
 }

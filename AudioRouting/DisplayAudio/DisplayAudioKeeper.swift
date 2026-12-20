@@ -160,10 +160,14 @@ final class DisplayAudioKeeper {
             return now.transferCount != last.transferCount && (now.isRunning || last.isRunning)
         }
         lastSamples = samples
-        // Whatever played took the link from all others. With two, the order is unknown.
-        if played.count == 1, ready[played[0].uid] != played[0].objectID || owner != played[0].uid {
-            ready = [played[0].uid: played[0].objectID]
-            owner = played[0].uid
+        // Whatever played took the link from all others. If two did, the one still open came last.
+        let stillOpen = played.filter { samples[$0.uid]?.isRunning == true }
+        let last = played.count == 1 ? played.first : stillOpen.count == 1 ? stillOpen.first : nil
+        if let last {
+            if ready[last.uid] != last.objectID || owner != last.uid {
+                ready = [last.uid: last.objectID]
+                owner = last.uid
+            }
         } else if played.count > 1 {
             ready = [:]
             owner = nil

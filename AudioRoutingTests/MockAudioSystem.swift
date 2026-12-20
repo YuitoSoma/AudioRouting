@@ -85,6 +85,7 @@ final class MockRouteFactory: AudioRouteFactory {
         private(set) var isStopped = false
         private(set) var updateCount = 0
         private(set) var gain: Float32
+        var settleTime: TimeInterval = 0
         var failUpdate = false
         var hasRunIO = true
         let interrupt: @MainActor () -> Void
@@ -113,6 +114,7 @@ final class MockRouteFactory: AudioRouteFactory {
         }
 
         func setGain(_ gain: Float32) {
+            if gain == 0, self.gain != 0 { log("mute \(bundleID) \(deviceUID)") }
             self.gain = gain
         }
     }
@@ -120,7 +122,11 @@ final class MockRouteFactory: AudioRouteFactory {
     struct Failure: Error {}
 
     private(set) var started: [Route] = []
-    private(set) var events: [String] = []
+    private(set) var events: [String] = [] {
+        didSet { if let last = events.last { onEvent?(last) } }
+    }
+    /// Called for each event as it happens.
+    var onEvent: (@MainActor (String) -> Void)?
     private(set) var startAttempts = 0
     var failingDeviceUIDs: Set<String> = []
     var failVolumeRoute = false
@@ -131,7 +137,7 @@ final class MockRouteFactory: AudioRouteFactory {
     var runningVolume: [Route] { started.filter { !$0.isStopped && $0.bundleID == SoftwareVolume.routeName } }
 
     func startRoute(
-        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute {
         startAttempts += 1
@@ -139,13 +145,14 @@ final class MockRouteFactory: AudioRouteFactory {
         let route = Route(bundleID: bundleID, deviceUID: device.uid, processObjectIDs: processObjectIDs, gain: gain,
                           interrupt: onInterrupted, log: { [weak self] in self?.events.append($0) })
         route.failUpdate = failUpdates
+        route.settleTime = settleTime
         events.append("start \(bundleID) \(device.uid)")
         started.append(route)
         return route
     }
 
     func startVolumeRoute(
-        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute {
         startAttempts += 1
@@ -153,6 +160,7 @@ final class MockRouteFactory: AudioRouteFactory {
         let route = Route(bundleID: SoftwareVolume.routeName, deviceUID: device.uid, processObjectIDs: processObjectIDs,
                           gain: gain, interrupt: onInterrupted, log: { [weak self] in self?.events.append($0) })
         route.failUpdate = failUpdates
+        route.settleTime = settleTime
         events.append("start \(SoftwareVolume.routeName) \(device.uid)")
         started.append(route)
         return route

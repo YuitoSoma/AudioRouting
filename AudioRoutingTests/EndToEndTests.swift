@@ -34,19 +34,19 @@ final class EndToEndTests: XCTestCase {
         private(set) var routes: [String: ProcessRouter] = [:]
         private(set) var starts = 0
 
-        func startRoute(bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        func startRoute(bundleID: String, processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
                         onInterrupted: @escaping @MainActor () -> Void) throws -> ActiveAudioRoute {
-            try start(bundleID, .processes(processObjectIDs), device, gain, onInterrupted)
+            try start(bundleID, .processes(processObjectIDs), device, gain, settleTime, onInterrupted)
         }
 
-        func startVolumeRoute(excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32,
+        func startVolumeRoute(excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
                               onInterrupted: @escaping @MainActor () -> Void) throws -> ActiveAudioRoute {
-            try start(SoftwareVolume.routeName, .allExcept(processObjectIDs), device, gain, onInterrupted)
+            try start(SoftwareVolume.routeName, .allExcept(processObjectIDs), device, gain, settleTime, onInterrupted)
         }
 
-        private func start(_ name: String, _ target: TapTarget, _ device: AudioOutputDevice, _ gain: Float32,
+        private func start(_ name: String, _ target: TapTarget, _ device: AudioOutputDevice, _ gain: Float32, _ settleTime: TimeInterval,
                            _ onInterrupted: @escaping @MainActor () -> Void) throws -> ProcessRouter {
-            let router = try ProcessRouter(bundleID: name, target: target, device: device, gain: gain,
+            let router = try ProcessRouter(bundleID: name, target: target, device: device, gain: gain, settleTime: settleTime,
                                            metering: true, onInterrupted: onInterrupted)
             routes[name] = router
             starts += 1
