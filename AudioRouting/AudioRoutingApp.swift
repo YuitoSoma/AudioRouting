@@ -95,6 +95,7 @@ final class AppModel {
         let displayKeeper = DisplayAudioKeeper(
             displays: { [routingManager] in routingManager.displaysInUse },
             hardware: DCPDisplayAudioHardware(), scheduler: scheduler,
+            onRestart: { [routingManager] in routingManager.displayRestarting(uid: $0) },
             onRecovered: { [routingManager] in routingManager.displayRecovered(uid: $0) }
         )
         displayKeeper.start()

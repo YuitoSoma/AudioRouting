@@ -316,6 +316,28 @@ final class OneDisplayTests: XCTestCase {
         XCTAssertEqual(manager.softwareVolumeState, .on(deviceUID: "monitor"))
     }
 
+    /// Connecting a display can stop the audio several times in a row; the volume must not lapse.
+    func testRoutesStoppedByALinkRestartComeBackAtOnceEveryTime() throws {
+        store.stored = AppRoutingSettings(softwareVolume: 50, appVolumes: [chrome: AppVolume(volume: 80)])
+        let manager = makeManager()
+        for _ in 0..<6 {
+            manager.displayRestarting(uid: "monitor")
+            scheduler.advance(by: 1)
+            try XCTUnwrap(factory.runningVolume.first).interrupt()
+            try XCTUnwrap(factory.running.first).interrupt()
+            XCTAssertEqual(factory.runningVolume.count, 1)
+            XCTAssertEqual(factory.running.count, 1)
+            XCTAssertNil(manager.failure(for: chrome))
+            XCTAssertEqual(manager.softwareVolumeState, .on(deviceUID: "monitor"))
+        }
+        // Much later, or on another output, a route that stops early is a failure as before.
+        scheduler.advance(by: RoutingManager.stableRunTime)
+        factory.running.first?.interrupt()
+        XCTAssertNil(manager.failure(for: chrome), "it ran for a while")
+        factory.running.first?.interrupt()
+        XCTAssertNotNil(manager.failure(for: chrome))
+    }
+
     func testOldSettingsStillLoad() throws {
         let old = try JSONDecoder().decode(AppRoutingSettings.self, from: Data(#"{"routes":{"a":"b"}}"#.utf8))
         XCTAssertNil(old.preferredDisplayUID)

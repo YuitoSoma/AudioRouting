@@ -111,6 +111,7 @@ final class RoutingManager {
     @ObservationIgnored private let scheduler: Scheduler
     @ObservationIgnored private let onlyOneDisplayPlays: Bool
     @ObservationIgnored private var lastDefaultUID: String?
+    @ObservationIgnored private var linkRestarts: [String: TimeInterval] = [:]
     /// When the set of devices last changed, or this app changed the default output.
     @ObservationIgnored private var lastSystemChange: TimeInterval = -.infinity
     @ObservationIgnored private var routers: [String: ActiveAudioRoute] = [:]
@@ -372,6 +373,18 @@ final class RoutingManager {
         return deviceMonitor.devices.filter { $0.isDisplay && wanted.contains($0.uid) }
     }
 
+    /// Routes to a display stop when its audio link is restarted; for this long that is expected.
+    static let linkRestartTime: TimeInterval = 5
+
+    /// The display's audio link is about to be restarted.
+    func displayRestarting(uid: String) {
+        linkRestarts[uid] = scheduler.now
+    }
+
+    private func isRestarting(_ uid: String) -> Bool {
+        linkRestarts[uid].map { scheduler.now - $0 < Self.linkRestartTime } ?? false
+    }
+
     /// A display's audio runs again: start what had failed on it.
     func displayRecovered(uid: String) {
         for (bundleID, failure) in failedRoutes where failure.route.deviceUID == uid {
@@ -529,7 +542,10 @@ final class RoutingManager {
         let ranFor = scheduler.now - volumeRouteStartTime
         logger.error("volume route interrupted after \(ranFor, privacy: .public) s (device ran: \(hasRunIO, privacy: .public))")
         stopVolumeRoute()
-        if hasRunIO, ranFor >= Self.stableRunTime {
+        // Without a delay: until the route is back, apps play at full volume.
+        if isRestarting(deviceUID) {
+            reconcile()
+        } else if hasRunIO, ranFor >= Self.stableRunTime {
             volumeAttempts = 0
             reconcile()
         } else {
@@ -695,7 +711,9 @@ final class RoutingManager {
         let hasRunIO = routers[bundleID]?.hasRunIO ?? false
         logger.error("route \(bundleID, privacy: .public) interrupted after \(ranFor, privacy: .public) s (device ran: \(hasRunIO, privacy: .public))")
         stopRouter(bundleID: bundleID)
-        if hasRunIO, ranFor >= Self.stableRunTime {
+        if isRestarting(route.deviceUID) {
+            reconcile()
+        } else if hasRunIO, ranFor >= Self.stableRunTime {
             attempts[bundleID] = nil
             reconcile()
         } else {
