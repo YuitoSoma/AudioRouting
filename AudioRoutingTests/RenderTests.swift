@@ -38,6 +38,46 @@ final class RenderTests: XCTestCase {
         }
     }
 
+    /// The one-pass render must give exactly the samples of the separate copy and gain steps.
+    func testRenderMatchesCopyAndGainBitForBit() {
+        struct Layout { var input: [Int], output: [Int], inputFrames: Int, outputFrames: Int, skip: Int, stereo: StereoPair }
+        let layouts = [
+            Layout(input: [2], output: [2], inputFrames: 512, outputFrames: 512, skip: 0, stereo: .first),
+            Layout(input: [2], output: [2], inputFrames: 511, outputFrames: 511, skip: 0, stereo: .first),
+            Layout(input: [2], output: [2], inputFrames: 300, outputFrames: 512, skip: 0, stereo: .first),
+            Layout(input: [2], output: [2], inputFrames: 512, outputFrames: 300, skip: 0, stereo: .first),
+            Layout(input: [1, 2], output: [2], inputFrames: 512, outputFrames: 512, skip: 1, stereo: .first),
+            Layout(input: [2], output: [2], inputFrames: 512, outputFrames: 512, skip: 0, stereo: StereoPair(left: 1, right: 0)),
+            Layout(input: [1], output: [2], inputFrames: 512, outputFrames: 512, skip: 0, stereo: .first),
+            Layout(input: [1, 1], output: [1, 1], inputFrames: 512, outputFrames: 512, skip: 0, stereo: .first),
+            Layout(input: [2], output: [8], inputFrames: 512, outputFrames: 512, skip: 0, stereo: StereoPair(left: 2, right: 3)),
+            Layout(input: [2], output: [2], inputFrames: 0, outputFrames: 512, skip: 0, stereo: .first),
+        ]
+        for (index, layout) in layouts.enumerated() {
+            let input = Buffers(channelsPerBuffer: layout.input, frames: layout.inputFrames) { buffer, frame, channel in
+                Float32(sin(Double(frame * 7 + channel * 3 + buffer) * 0.37)) * 0.9
+            }
+            for (from, to) in [(1, 1), (0.5, 0.5), (0, 0), (1, 0.3), (0, 1), (0.123, 0.77)] as [(Float32, Float32)] {
+                let expected = Buffers(channelsPerBuffer: layout.output, frames: layout.outputFrames) { _, _, _ in 99 }
+                let actual = Buffers(channelsPerBuffer: layout.output, frames: layout.outputFrames) { _, _, _ in 99 }
+                AudioBufferCopy.copy(from: input.list.unsafePointer, to: expected.list.unsafeMutablePointer,
+                                     skipInputBuffers: layout.skip, stereo: layout.stereo)
+                AudioBufferCopy.applyGain(to: expected.list.unsafeMutablePointer, from: from, to: to)
+                AudioBufferCopy.render(from: input.list.unsafePointer, to: actual.list.unsafeMutablePointer,
+                                       skipInputBuffers: layout.skip, stereo: layout.stereo, gainFrom: from, gainTo: to)
+                var differences = 0
+                for (buffer, channels) in layout.output.enumerated() {
+                    for frame in 0..<layout.outputFrames {
+                        for channel in 0..<channels
+                        where expected.sample(buffer: buffer, frame: frame, channel: channel)
+                            != actual.sample(buffer: buffer, frame: frame, channel: channel) { differences += 1 }
+                    }
+                }
+                XCTAssertEqual(differences, 0, "layout \(index), gain \(from) -> \(to)")
+            }
+        }
+    }
+
     func testCopiesInterleavedStereoToStereo() {
         let input = Buffers(channelsPerBuffer: [2], frames: 4) { _, frame, channel in Float32(frame * 10 + channel) }
         let output = Buffers(channelsPerBuffer: [2], frames: 4) { _, _, _ in 99 }

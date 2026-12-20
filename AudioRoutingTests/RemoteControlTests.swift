@@ -153,6 +153,93 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertEqual(remote.statusWriteCount, 3)
     }
 
+    // MARK: Without polling
+
+    private func eventually(_ timeout: TimeInterval = 3, _ condition: () throws -> Bool) async rethrows -> TimeInterval? {
+        let start = ContinuousClock.now
+        while ContinuousClock.now - start < .seconds(timeout) {
+            if try condition() { return Double((ContinuousClock.now - start).components.attoseconds) / 1e18 + Double((ContinuousClock.now - start).components.seconds) }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return nil
+    }
+
+    func testRequestIsAppliedAndStatusWrittenWithoutWaitingForThePoll() async throws {
+        let (manager, remote) = makeRemote()
+        remote.start(interval: 1000)
+        defer { remote.stop() }
+        for (index, device) in ["headphones", "hdmi"].enumerated() {
+            try writeRequest(remote, "\(index).json", #"{"bundleID":"com.spotify.client","deviceUID":"\#(device)"}"#)
+            let time = await eventually { manager.selectedDeviceUID(for: "com.spotify.client") == device }
+            XCTAssertLessThan(try XCTUnwrap(time), 0.9)
+            let written = try await eventually { try readStatus(remote).apps.first { $0.bundleID == "com.spotify.client" }?.deviceUID == device }
+            XCTAssertNotNil(written)
+        }
+    }
+
+    func testEveryKindOfChangeIsWrittenWithoutThePoll() async throws {
+        let (manager, remote) = makeRemote()
+        remote.start(interval: 1000)
+        defer { remote.stop() }
+        system.processes.append(.mock(30, pid: 300, "com.apple.Safari"))
+        system.notifyProcesses()
+        var seen = try await eventually { try readStatus(remote).apps.contains { $0.bundleID == "com.apple.Safari" } }
+        XCTAssertNotNil(seen, "app")
+        manager.setSoftwareVolume(40)
+        seen = try await eventually { try readStatus(remote).softwareVolume?.volume == 40 }
+        XCTAssertNotNil(seen, "volume")
+        system.defaultUID = "headphones"
+        system.notifyDevices()
+        seen = try await eventually { try readStatus(remote).defaultOutputUID == "headphones" }
+        XCTAssertNotNil(seen, "default output")
+        system.devices.removeLast()
+        system.notifyDevices()
+        seen = try await eventually { try readStatus(remote).devices.count == 2 }
+        XCTAssertNotNil(seen, "devices")
+        // Nothing changes any more: nothing is written.
+        try await Task.sleep(for: .milliseconds(200))
+        let count = remote.statusWriteCount
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(remote.statusWriteCount, count)
+    }
+
+    /// A writer that does not rename: the file is seen while still empty.
+    func testRequestWrittenInPlaceIsNotLost() async throws {
+        let (manager, remote) = makeRemote()
+        remote.start(interval: 1000)
+        defer { remote.stop() }
+        let url = remote.requestsURL.appendingPathComponent("slow.json")
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        try await Task.sleep(for: .milliseconds(300))
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: Data(#"{"bundleID":"com.spotify.client","deviceUID":"hdmi"}"#.utf8))
+        try handle.close()
+        let time = await eventually { manager.selectedDeviceUID(for: "com.spotify.client") == "hdmi" }
+        XCTAssertNotNil(time)
+    }
+
+    func testMalformedRequestIsStillDeleted() async throws {
+        let (_, remote) = makeRemote()
+        remote.start(interval: 1000)
+        defer { remote.stop() }
+        try writeRequest(remote, "bad.json", "nonsense")
+        let time = try await eventually { try FileManager.default.contentsOfDirectory(atPath: remote.requestsURL.path).isEmpty }
+        XCTAssertNotNil(time)
+    }
+
+    func testRequestsFolderThatIsDeletedIsMadeAndWatchedAgain() async throws {
+        let (manager, remote) = makeRemote()
+        remote.start(interval: 1000)
+        defer { remote.stop() }
+        try FileManager.default.removeItem(at: remote.requestsURL)
+        let made = await eventually { FileManager.default.fileExists(atPath: remote.requestsURL.path) }
+        XCTAssertNotNil(made)
+        try await Task.sleep(for: .milliseconds(100))
+        try writeRequest(remote, "1.json", #"{"bundleID":"com.spotify.client","deviceUID":"hdmi"}"#)
+        let time = await eventually { manager.selectedDeviceUID(for: "com.spotify.client") == "hdmi" }
+        XCTAssertNotNil(time)
+    }
+
     func testStopRemovesStatus() {
         let (_, remote) = makeRemote()
         remote.tick()
