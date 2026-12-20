@@ -5,9 +5,9 @@ import os
 /// macOS 27) and restarts its audio link, so the sound comes back without replugging anything.
 @MainActor
 final class DisplayAudioKeeper {
-    static let interval: TimeInterval = 1
+    static let interval: TimeInterval = 0.5
     /// An engine that is open but has not moved for this long is stuck (it normally moves every 0.26 s).
-    static let stuckTime: TimeInterval = 1.5
+    static let stuckTime: TimeInterval = 1
     /// Waits after each restart in a row that did not help; the last one repeats.
     static let retryDelays: [TimeInterval] = [2, 5, 15, 60]
 

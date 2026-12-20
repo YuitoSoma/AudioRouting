@@ -65,7 +65,7 @@ final class DisplayAudioKeeperTests: XCTestCase {
         run(3, moving: true)
         // Another display was connected: the engine stops moving while an app keeps it open.
         hardware.onRestart = { [unowned self] in self.hardware.set($0, running: true, count: 1) }
-        run(4)
+        run(2)
         XCTAssertEqual(hardware.restarts, ["monitor"])
         run(5, moving: true)
         XCTAssertEqual(hardware.restarts, ["monitor"])
@@ -86,7 +86,7 @@ final class DisplayAudioKeeperTests: XCTestCase {
         run(40)
         let before = hardware.restarts.count
         keeper.devicesChanged()
-        run(3)
+        run(2)
         XCTAssertEqual(hardware.restarts.count, before + 1)
     }
 
