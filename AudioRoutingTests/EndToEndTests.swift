@@ -71,7 +71,7 @@ final class EndToEndTests: XCTestCase {
         let devices = system.outputDevices()
         guard let defaultUID = system.defaultOutputDeviceUID(),
               let first = devices.first(where: { $0.uid == defaultUID }),
-              let second = devices.first(where: { $0.uid != defaultUID && OutputProbe.runs($0.objectID) })
+              let second = devices.first(where: { $0.uid != defaultUID && Self.canPlay($0, with: first) && OutputProbe.runs($0.objectID) })
         else { throw XCTSkip("動いている出力デバイスが2つないためスキップ") }
         self.first = first
         self.second = second
@@ -88,6 +88,11 @@ final class EndToEndTests: XCTestCase {
         players = []
         files.forEach { try? FileManager.default.removeItem(at: $0) }
         files = []
+    }
+
+    /// Two displays cannot play at once on some Macs; even probing the other one stops the first.
+    private static func canPlay(_ device: AudioOutputDevice, with first: AudioOutputDevice) -> Bool {
+        !(DisplayAudioPolicy.onlyOneDisplayPlays && device.isDisplay && first.isDisplay && device.uid != first.uid)
     }
 
     private func makeManager(_ settings: AppRoutingSettings = AppRoutingSettings()) -> RoutingManager {
@@ -237,7 +242,7 @@ final class EndToEndTests: XCTestCase {
     /// A connected device whose clock never starts is reported as failed, without blocking the main
     /// thread. Runs only while such a device is connected.
     func testHungDeviceIsReportedWithoutBlocking() async throws {
-        guard let hung = system.outputDevices().first(where: { !OutputProbe.runs($0.objectID) }) else {
+        guard let hung = system.outputDevices().first(where: { Self.canPlay($0, with: first) && !OutputProbe.runs($0.objectID) }) else {
             throw XCTSkip("動かない出力デバイスがないためスキップ")
         }
         system.defaultUID = first.uid
