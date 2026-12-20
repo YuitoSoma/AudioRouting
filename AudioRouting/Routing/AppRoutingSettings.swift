@@ -38,6 +38,8 @@ struct AppRoutingSettings: Codable, Equatable, Sendable {
     var preferredDisplayUID: String?
     /// The user's default output while another display stands in for it.
     var displacedDefaultUID: String?
+    /// The same for the output of system sounds.
+    var displacedSystemSoundUID: String?
 
     init(routes: [String: String] = [:], deviceNames: [String: String] = [:],
          softwareVolume: Int = 100, softwareMuted: Bool = false, appVolumes: [String: AppVolume] = [:]) {
@@ -58,6 +60,7 @@ struct AppRoutingSettings: Codable, Equatable, Sendable {
         appVolumes = try container.decodeIfPresent([String: AppVolume].self, forKey: .appVolumes) ?? [:]
         preferredDisplayUID = try container.decodeIfPresent(String.self, forKey: .preferredDisplayUID)
         displacedDefaultUID = try container.decodeIfPresent(String.self, forKey: .displacedDefaultUID)
+        displacedSystemSoundUID = try container.decodeIfPresent(String.self, forKey: .displacedSystemSoundUID)
     }
 
     /// Keeps names only for devices some route still uses.

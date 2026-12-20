@@ -509,6 +509,67 @@ final class OneDisplayTests: XCTestCase {
         XCTAssertTrue(factory.events.contains("mute \(SoftwareVolume.routeName) monitor"))
     }
 
+    /// An alert on the silent display would stop the playing one.
+    func testSystemSoundsFollowThePlayingDisplayAndComeBack() {
+        system.systemSoundUID = "monitor"
+        let manager = makeManager()
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        XCTAssertEqual(system.systemSoundUID, "elgato")
+        XCTAssertEqual(store.stored.displacedSystemSoundUID, "monitor")
+        manager.revertToDefault(app: chrome)
+        XCTAssertEqual(system.systemSoundUID, "monitor")
+        XCTAssertNil(store.stored.displacedSystemSoundUID)
+
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        manager.restoreDefaultOutput()
+        XCTAssertEqual(system.systemSoundUID, "monitor", "on quit")
+
+        system.systemSoundUID = "elgato"
+        store.stored.displacedSystemSoundUID = "monitor"
+        store.stored.routes = [:]
+        system.defaultUID = "monitor"
+        store.stored.displacedDefaultUID = nil
+        _ = makeManager()
+        XCTAssertEqual(system.systemSoundUID, "monitor", "after a crash")
+    }
+
+    func testSystemSoundsElsewhereAreLeftAlone() {
+        system.systemSoundUID = "speakers"
+        let manager = makeManager()
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        XCTAssertEqual(system.systemSoundUID, "speakers")
+
+        // Picked by the user while the Elgato stood in: kept.
+        system.systemSoundUID = "monitor"
+        system.notifyDevices()
+        XCTAssertEqual(system.systemSoundUID, "elgato")
+        system.systemSoundUID = "speakers"
+        system.notifyDevices()
+        manager.revertToDefault(app: chrome)
+        XCTAssertEqual(system.systemSoundUID, "speakers")
+        XCTAssertNil(store.stored.displacedSystemSoundUID)
+    }
+
+    /// The old route fades out at once, and comes back if the default output did not change after all.
+    func testRouteIsMutedAsSoonAsTheDefaultMoves() throws {
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        let devices = AudioDeviceMonitor(system: system, scheduler: scheduler)
+        let manager = RoutingManager(
+            deviceMonitor: devices, processMonitor: AudioProcessMonitor(system: system, ownPID: 999, appName: { $0.bundleID }),
+            factory: factory, permission: MockPermission(.authorized), store: store, scheduler: scheduler, onlyOneDisplayPlays: true
+        )
+        manager.reconcile()
+        let route = try XCTUnwrap(factory.runningVolume.first)
+        system.defaultUID = "elgato"
+        system.notifyDevices()
+        XCTAssertEqual(route.gain, 0)
+        system.defaultUID = "monitor"
+        system.notifyDevices()
+        scheduler.advance(by: 1)
+        XCTAssertEqual(route.gain, 0.25, accuracy: 0.0001)
+        XCTAssertFalse(route.isStopped)
+    }
+
     func testOtherOutputsAreNotHeldBackAndAnUnfinishedRestartGivesUp() throws {
         store.stored = AppRoutingSettings(softwareVolume: 50)
         let manager = makeManager()

@@ -95,9 +95,12 @@ protocol AudioSystem: AnyObject {
     func defaultOutputDeviceUID() -> String?
     /// Changes the Mac's own default output. False if Core Audio refused.
     func setDefaultOutputDevice(_ device: AudioOutputDevice) -> Bool
+    /// The output for alerts and other system sounds; macOS keeps it apart from the default output.
+    func systemSoundDeviceUID() -> String?
+    func setSystemSoundDevice(_ device: AudioOutputDevice) -> Bool
     func audioProcesses() -> [AudioProcess]
 
-    /// Device added/removed or the system default output changed.
+    /// Device added/removed, or the default output or the one for system sounds changed.
     func observeDevices(_ handler: @escaping @MainActor () -> Void) -> AudioObservation
     /// Process list changed or a process started/stopped playing.
     func observeProcesses(_ handler: @escaping @MainActor () -> Void) -> AudioObservation

@@ -113,6 +113,7 @@ final class RoutingManager {
     @ObservationIgnored private let scheduler: Scheduler
     @ObservationIgnored private let onlyOneDisplayPlays: Bool
     @ObservationIgnored private var lastDefaultUID: String?
+    @ObservationIgnored private var systemSoundStandInUID: String?
     @ObservationIgnored private var defaultSwitch: (uid: String, time: TimeInterval)?
     @ObservationIgnored private var linkRestarts: [String: TimeInterval] = [:]
     @ObservationIgnored private var heldDisplays: [String: ScheduledTask] = [:]
@@ -161,6 +162,11 @@ final class RoutingManager {
         permissionStatus = permission.status
 
         deviceMonitor.onChange = { [weak self] in self?.devicesChanged() }
+        // The apps are moving already: fade out now rather than break off.
+        deviceMonitor.onDefaultOutputMoving = { [weak self] uid in
+            guard let self, self.volumeRouteDeviceUID != uid else { return }
+            self.volumeRoute?.setGain(0)
+        }
         processMonitor.onChange = { [weak self] in self?.reconcile() }
         rememberDeviceNames()
         deviceObjectIDs = currentDeviceObjectIDs()
@@ -437,6 +443,7 @@ final class RoutingManager {
 
     /// Puts the user's default output back (on quit).
     func restoreDefaultOutput() {
+        moveSystemSounds(busy: [], to: nil)
         guard let uid = settings.displacedDefaultUID, let device = deviceMonitor.device(uid: uid) else { return }
         changeDefaultOutput(to: device, displacing: nil)
     }
@@ -477,7 +484,27 @@ final class RoutingManager {
                   let device = winner.flatMap(deviceMonitor.device(uid:)) {
             changeDefaultOutput(to: device, displacing: displaced?.uid ?? current)
         }
+        moveSystemSounds(busy: busy, to: winner.flatMap(deviceMonitor.device(uid:)))
         return busy
+    }
+
+    /// An alert on a display that has to be silent would take the audio link from the playing one
+    /// and stop its sound. So system sounds play on that one too, until it is no longer needed.
+    private func moveSystemSounds(busy: Set<String>, to winner: AudioOutputDevice?) {
+        guard let current = deviceMonitor.systemSoundUID else { return }
+        var displaced = settings.displacedSystemSoundUID
+        // Somebody picked another output since: that is the user's choice now.
+        if let standIn = systemSoundStandInUID, standIn != current { displaced = nil }
+        if let uid = displaced, !busy.contains(uid), let device = deviceMonitor.device(uid: uid) {
+            if uid == current || deviceMonitor.setSystemSoundOutput(device) { displaced = nil }
+        } else if busy.contains(current), let winner, deviceMonitor.setSystemSoundOutput(winner) {
+            logger.notice("system sounds -> \(winner.name, privacy: .public) (standing in)")
+            displaced = displaced ?? current
+        }
+        systemSoundStandInUID = displaced == nil ? nil : deviceMonitor.systemSoundUID
+        guard settings.displacedSystemSoundUID != displaced else { return }
+        settings.displacedSystemSoundUID = displaced
+        store.save(settings)
     }
 
     private func changeDefaultOutput(to device: AudioOutputDevice, displacing displaced: String?) {

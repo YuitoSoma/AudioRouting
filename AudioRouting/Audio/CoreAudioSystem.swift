@@ -33,21 +33,27 @@ final class CoreAudioSystem: AudioSystem {
         }
     }
 
-    func defaultOutputDeviceUID() -> String? {
+    func defaultOutputDeviceUID() -> String? { deviceUID(kAudioHardwarePropertyDefaultOutputDevice) }
+    func setDefaultOutputDevice(_ device: AudioOutputDevice) -> Bool { set(kAudioHardwarePropertyDefaultOutputDevice, device) }
+    func systemSoundDeviceUID() -> String? { deviceUID(kAudioHardwarePropertyDefaultSystemOutputDevice) }
+    func setSystemSoundDevice(_ device: AudioOutputDevice) -> Bool { set(kAudioHardwarePropertyDefaultSystemOutputDevice, device) }
+
+    private func deviceUID(_ selector: AudioObjectPropertySelector) -> String? {
         guard let id: AudioObjectID = try? CoreAudioProperty.value(
-            CoreAudioProperty.systemObject, kAudioHardwarePropertyDefaultOutputDevice,
-            initial: AudioObjectID(kAudioObjectUnknown)
+            CoreAudioProperty.systemObject, selector, initial: AudioObjectID(kAudioObjectUnknown)
         ), id != kAudioObjectUnknown else { return nil }
         return try? CoreAudioProperty.string(id, kAudioDevicePropertyDeviceUID)
     }
 
-    func setDefaultOutputDevice(_ device: AudioOutputDevice) -> Bool {
+    private func set(_ selector: AudioObjectPropertySelector, _ device: AudioOutputDevice) -> Bool {
         var id = device.objectID
-        var address = CoreAudioProperty.address(kAudioHardwarePropertyDefaultOutputDevice)
+        var address = CoreAudioProperty.address(selector)
         let status = AudioObjectSetPropertyData(
             CoreAudioProperty.systemObject, &address, 0, nil, UInt32(MemoryLayout<AudioObjectID>.size), &id
         )
-        if status != noErr { logger.error("set default output: \(CoreAudioError.statusCode(status), privacy: .public)") }
+        if status != noErr {
+            logger.error("set \(CoreAudioProperty.fourCC(selector), privacy: .public): \(CoreAudioError.statusCode(status), privacy: .public)")
+        }
         return status == noErr
     }
 
@@ -77,6 +83,7 @@ final class CoreAudioSystem: AudioSystem {
         let observations = [
             kAudioHardwarePropertyDevices,
             kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioHardwarePropertyDefaultSystemOutputDevice,
         ].map { selector in
             RetryingObservation.start(scheduler: scheduler, onGiveUp: handler) {
                 CoreAudioProperty.listen(CoreAudioProperty.systemObject, selector, handler: handler)

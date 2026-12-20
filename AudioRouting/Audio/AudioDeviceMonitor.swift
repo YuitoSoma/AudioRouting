@@ -7,9 +7,15 @@ import Observation
 final class AudioDeviceMonitor {
     private(set) var devices: [AudioOutputDevice] = []
     private(set) var defaultOutputUID: String?
+    /// Where alerts and other system sounds play.
+    private(set) var systemSoundUID: String?
 
     /// Called after every refresh that changed the device set or the default output.
     @ObservationIgnored var onChange: (@MainActor () -> Void)?
+    /// Called at once when another default output is seen; `onChange` always follows, after the
+    /// usual short wait for more changes.
+    @ObservationIgnored var onDefaultOutputMoving: (@MainActor (_ uid: String) -> Void)?
+    @ObservationIgnored private var announcedMove = false
 
     @ObservationIgnored private let system: AudioSystem
     @ObservationIgnored private var observation: AudioObservation?
@@ -28,6 +34,7 @@ final class AudioDeviceMonitor {
         observation = nil
         refreshDebouncer.cancel()
         observation = system.observeDevices { [weak self] in
+            self?.announceMove()
             self?.refreshDebouncer.trigger()
         }
         refresh()
@@ -46,10 +53,26 @@ final class AudioDeviceMonitor {
         return true
     }
 
+    /// The same for the output of system sounds.
+    func setSystemSoundOutput(_ device: AudioOutputDevice) -> Bool {
+        guard system.setSystemSoundDevice(device) else { return false }
+        systemSoundUID = device.uid
+        return true
+    }
+
+    private func announceMove() {
+        guard !announcedMove, let uid = system.defaultOutputDeviceUID(), uid != defaultOutputUID else { return }
+        announcedMove = true
+        onDefaultOutputMoving?(uid)
+    }
+
     func refresh() {
         let newDevices = system.outputDevices()
         let newDefault = system.defaultOutputDeviceUID()
-        guard newDevices != devices || newDefault != defaultOutputUID else { return }
+        let newSystemSound = system.systemSoundDeviceUID()
+        guard newDevices != devices || newDefault != defaultOutputUID || newSystemSound != systemSoundUID || announcedMove else { return }
+        announcedMove = false
+        systemSoundUID = newSystemSound
         devices = newDevices
         defaultOutputUID = newDefault
         onChange?()

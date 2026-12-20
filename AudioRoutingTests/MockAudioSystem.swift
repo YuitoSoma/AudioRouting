@@ -26,6 +26,12 @@ final class MockAudioSystem: AudioSystem {
         defaultChanges.append(device.uid)
         return true
     }
+    var systemSoundUID: String?
+    func systemSoundDeviceUID() -> String? { systemSoundUID }
+    func setSystemSoundDevice(_ device: AudioOutputDevice) -> Bool {
+        systemSoundUID = device.uid
+        return true
+    }
     func audioProcesses() -> [AudioProcess] { processReads += 1; return processes }
 
     func observeDevices(_ handler: @escaping @MainActor () -> Void) -> AudioObservation {

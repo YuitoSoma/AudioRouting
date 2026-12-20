@@ -17,6 +17,8 @@ final class EndToEndTests: XCTestCase {
         func outputDevices() -> [AudioOutputDevice] { real.outputDevices() }
         func defaultOutputDeviceUID() -> String? { defaultUID ?? real.defaultOutputDeviceUID() }
         func setDefaultOutputDevice(_ device: AudioOutputDevice) -> Bool { false }
+        func systemSoundDeviceUID() -> String? { nil }
+        func setSystemSoundDevice(_ device: AudioOutputDevice) -> Bool { false }
         func audioProcesses() -> [AudioProcess] {
             real.audioProcesses().compactMap { process in
                 bundleIDs[process.pid].map {
