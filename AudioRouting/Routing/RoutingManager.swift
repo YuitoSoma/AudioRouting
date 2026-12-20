@@ -102,6 +102,8 @@ final class RoutingManager {
 
     /// Called when devices were added, removed or reconnected.
     @ObservationIgnored var onDeviceSetChange: (@MainActor () -> Void)?
+    /// Called right before the default output moves to a display.
+    @ObservationIgnored var prepareDisplay: (@MainActor (AudioOutputDevice) -> Void)?
 
     @ObservationIgnored let deviceMonitor: AudioDeviceMonitor
     @ObservationIgnored let processMonitor: AudioProcessMonitor
@@ -365,6 +367,11 @@ final class RoutingManager {
     /// How long after devices come or go a new default output is macOS's doing, not the user's.
     static let defaultOutputSettleTime: TimeInterval = 5
 
+    /// All connected displays if only one of them can play, for DisplayAudioKeeper.
+    var competingDisplays: [AudioOutputDevice] {
+        onlyOneDisplayPlays ? deviceMonitor.devices.filter(\.isDisplay) : []
+    }
+
     /// The displays that should be able to play now, for DisplayAudioKeeper.
     var displaysInUse: [AudioOutputDevice] {
         if onlyOneDisplayPlays { return playingDisplayUID.flatMap(deviceMonitor.device(uid:)).map { [$0] } ?? [] }
@@ -440,6 +447,7 @@ final class RoutingManager {
 
     private func changeDefaultOutput(to device: AudioOutputDevice, displacing displaced: String?) {
         if device.uid != deviceMonitor.defaultOutputUID {
+            if device.isDisplay { prepareDisplay?(device) }
             guard deviceMonitor.setDefaultOutput(device) else { return }
             logger.notice("default output -> \(device.name, privacy: .public)\(displaced == nil ? "" : " (standing in)", privacy: .public)")
             lastSystemChange = scheduler.now
@@ -601,6 +609,7 @@ final class RoutingManager {
             self.deviceMonitor.refresh()
             self.processMonitor.refresh()
             self.clearAllFailures()
+            self.onDeviceSetChange?()
             self.reconcile(rebuilding: self.deviceMonitor.deviceUIDs)
         }
     }

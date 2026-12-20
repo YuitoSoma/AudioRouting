@@ -18,6 +18,8 @@ protocol DisplayAudioHardware: AnyObject {
     func sample(deviceUID: String) -> DisplayEngineSample?
     /// Makes the driver set up the display's audio link again, without touching the picture.
     func restartLink(of device: AudioOutputDevice, completion: @escaping @MainActor (Bool) -> Void)
+    /// Blocks until the restarts asked for so far are done, or for `timeout`.
+    func waitForRestarts(timeout: TimeInterval)
 }
 
 /// The real hardware: Apple Silicon's display driver (DCPAVAudioDriver) and Core Audio.
@@ -51,6 +53,12 @@ final class DCPDisplayAudioHardware: DisplayAudioHardware {
             let ok = Self.toggleFormat(id)
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(ok) } }
         }
+    }
+
+    func waitForRestarts(timeout: TimeInterval) {
+        let done = DispatchSemaphore(value: 0)
+        Self.queue.async { done.signal() }
+        _ = done.wait(timeout: .now() + timeout)
     }
 
     private nonisolated static func toggleFormat(_ device: AudioObjectID) -> Bool {

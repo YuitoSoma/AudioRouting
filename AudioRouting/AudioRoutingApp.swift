@@ -89,18 +89,22 @@ final class AppModel {
         routingManager.onPermissionStatusChange = { [weak self] status in
             self?.updatePermissionPolling(status)
         }
-        routingManager.reconcile()
-        updatePermissionPolling(routingManager.permissionStatus)
-
         let displayKeeper = DisplayAudioKeeper(
             displays: { [routingManager] in routingManager.displaysInUse },
+            competing: { [routingManager] in routingManager.competingDisplays },
             hardware: DCPDisplayAudioHardware(), scheduler: scheduler,
             onRestart: { [routingManager] in routingManager.displayRestarting(uid: $0) },
             onRecovered: { [routingManager] in routingManager.displayRecovered(uid: $0) }
         )
+        // Before the first reconcile, which may start sound on a display that is idle now.
+        displayKeeper.devicesChanged()
         displayKeeper.start()
         self.displayKeeper = displayKeeper
         routingManager.onDeviceSetChange = { [weak displayKeeper] in displayKeeper?.devicesChanged() }
+        routingManager.prepareDisplay = { [weak displayKeeper] in displayKeeper?.prepare($0) }
+
+        routingManager.reconcile()
+        updatePermissionPolling(routingManager.permissionStatus)
 
         let remote = RemoteControl(router: routingManager)
         remote.start()

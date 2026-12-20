@@ -17,6 +17,9 @@ private final class MockDisplayHardware: DisplayAudioHardware {
         if finishesRestarts { completion(true) }
     }
 
+    private(set) var waits = 0
+    func waitForRestarts(timeout: TimeInterval) { waits += 1 }
+
     func set(_ uid: String, running: Bool, count: Int) {
         samples[uid] = DisplayEngineSample(isRunning: running, transferCount: count)
     }
@@ -104,6 +107,67 @@ final class DisplayAudioKeeperTests: XCTestCase {
         displays = [.mock(2, "usb-display", isDisplay: true)]
         run(10)
         XCTAssertEqual(hardware.restarts, [])
+    }
+
+    // MARK: Preparing displays nobody uses
+
+    private func makeCompeting() {
+        keeper.stop()
+        let all = [AudioOutputDevice.mock(1, "monitor", isDisplay: true), .mock(2, "elgato", isDisplay: true)]
+        keeper = DisplayAudioKeeper(displays: { [unowned self] in self.displays }, competing: { all }, hardware: hardware,
+                                    scheduler: scheduler, onRecovered: { [unowned self] in self.recovered.append($0) })
+        hardware.set("monitor", running: true, count: 0)
+        hardware.set("elgato", running: false, count: 0)
+        keeper.start()
+    }
+
+    func testIdleDisplayIsPreparedOnceWhileTheOtherPlays() {
+        makeCompeting()
+        run(30, moving: true)
+        XCTAssertEqual(Set(hardware.restarts), ["elgato"], "the playing one is never touched")
+        XCTAssertLessThanOrEqual(hardware.restarts.count, 2)
+        let before = hardware.restarts.count
+        run(30, moving: true)
+        XCTAssertEqual(hardware.restarts.count, before)
+    }
+
+    func testDisplayThatLostTheLinkIsPreparedOnceItIsIdle() {
+        makeCompeting()
+        run(5, moving: true)
+        let before = hardware.restarts.count
+        displays = [.mock(2, "elgato", isDisplay: true)]
+        for _ in 0..<3 { hardware.move("elgato"); scheduler.advance(by: 1) }
+        XCTAssertEqual(hardware.restarts.count, before, "not while an app still has it open")
+        hardware.set("monitor", running: false, count: hardware.samples["monitor"]!.transferCount)
+        for _ in 0..<10 { hardware.move("elgato"); scheduler.advance(by: 1) }
+        XCTAssertEqual(Array(hardware.restarts.dropFirst(before)), ["monitor"])
+    }
+
+    func testDeviceChangePreparesIdleDisplaysBeforeGoingOn() {
+        makeCompeting()
+        keeper.devicesChanged()
+        XCTAssertEqual(hardware.restarts, ["elgato"])
+        XCTAssertEqual(hardware.waits, 1)
+    }
+
+    func testDisplayIsPreparedAgainRightBeforeASwitchButNeverWhilePlaying() {
+        makeCompeting()
+        run(5, moving: true)
+        let before = hardware.restarts.count
+        keeper.prepare(.mock(2, "elgato", isDisplay: true))
+        XCTAssertEqual(Array(hardware.restarts.dropFirst(before)), ["elgato"])
+        keeper.prepare(.mock(1, "monitor", isDisplay: true))
+        keeper.prepare(.mock(3, "speakers"))
+        XCTAssertEqual(hardware.restarts.count, before + 1)
+    }
+
+    func testCounterResetByPreparingIsNotTakenForPlaying() {
+        makeCompeting()
+        hardware.set("monitor", running: false, count: 50)
+        hardware.set("elgato", running: false, count: 50)
+        hardware.onRestart = { [unowned self] in self.hardware.set($0, running: false, count: Int.random(in: 0..<1_000_000)) }
+        run(30)
+        XCTAssertEqual(hardware.restarts.sorted(), ["elgato", "monitor"])
     }
 
     func testStopEndsChecking() {
@@ -213,6 +277,18 @@ final class OneDisplayTests: XCTestCase {
         XCTAssertNil(store.stored.displacedDefaultUID)
         XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["monitor"])
         XCTAssertEqual(manager.displaysInUse.map(\.uid), ["monitor"])
+    }
+
+    func testDisplayIsPreparedBeforeTheDefaultMovesToIt() {
+        let manager = makeManager()
+        var prepared: [String] = []
+        manager.prepareDisplay = { [unowned self] in
+            XCTAssertNotEqual(self.system.defaultUID, $0.uid)
+            prepared.append($0.uid)
+        }
+        manager.setOutput(app: chrome, deviceUID: "elgato")
+        manager.restoreDefaultOutput()
+        XCTAssertEqual(prepared, ["elgato", "monitor"])
     }
 
     func testSavedRouteFollowsTheDisplayAsItComesAndGoes() {
