@@ -1,3 +1,4 @@
+import CoreAudio
 import AppKit
 import SwiftUI
 
