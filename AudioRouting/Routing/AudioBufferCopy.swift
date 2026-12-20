@@ -1,3 +1,4 @@
+import Accelerate
 import CoreAudio
 
 /// The output channels (0-based, counted across all output buffers) that carry stereo audio.
@@ -27,6 +28,45 @@ struct StereoPair: Equatable, Sendable {
 /// input goes to both channels of the pair. Every other output channel is zeroed.
 /// Real-time safe: no allocation, no locks.
 enum AudioBufferCopy {
+    /// Copy and gain in one go. The usual case (stereo tap to a stereo device) takes one pass over
+    /// the buffer instead of three; the samples are the same as with `copy` and `applyGain`.
+    static func render(
+        from input: UnsafePointer<AudioBufferList>, to output: UnsafeMutablePointer<AudioBufferList>,
+        skipInputBuffers: Int, stereo: StereoPair, gainFrom: Float32, gainTo: Float32
+    ) {
+        let outputs = UnsafeMutableAudioBufferListPointer(output)
+        let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        guard stereo == .first, outputs.count == 1, outputs[0].mNumberChannels == 2,
+              inputs.count == skipInputBuffers + 1, inputs[skipInputBuffers].mNumberChannels == 2,
+              let source = inputs[skipInputBuffers].mData?.assumingMemoryBound(to: Float32.self),
+              let destination = outputs[0].mData?.assumingMemoryBound(to: Float32.self)
+        else {
+            copy(from: input, to: output, skipInputBuffers: skipInputBuffers, stereo: stereo)
+            applyGain(to: output, from: gainFrom, to: gainTo)
+            return
+        }
+        let frameSize = 2 * MemoryLayout<Float32>.size
+        let frames = Int(outputs[0].mDataByteSize) / frameSize
+        let copied = min(frames, Int(inputs[skipInputBuffers].mDataByteSize) / frameSize)
+        if gainFrom != gainTo {
+            let step = (gainTo - gainFrom) / Float32(max(frames, 1))
+            for frame in 0..<copied {
+                let gain = gainFrom + step * Float32(frame + 1)
+                destination[2 * frame] = source[2 * frame] * gain
+                destination[2 * frame + 1] = source[2 * frame + 1] * gain
+            }
+        } else if gainTo == 1 {
+            memcpy(destination, source, copied * frameSize)
+        } else {
+            var gain = gainTo
+            vDSP_vsmul(source, 1, &gain, destination, 1, vDSP_Length(2 * copied))
+        }
+        let written = copied * frameSize
+        if written < Int(outputs[0].mDataByteSize) {
+            memset(UnsafeMutableRawPointer(destination) + written, 0, Int(outputs[0].mDataByteSize) - written)
+        }
+    }
+
     /// - Parameter skipInputBuffers: leading input buffers to ignore (the output device's own
     ///   input streams, which the aggregate lists before the tap's).
     /// - Parameter stereo: the output channels for left and right.

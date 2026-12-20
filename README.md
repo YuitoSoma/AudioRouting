@@ -77,7 +77,7 @@ macOS 27 では、HDMI・DisplayPort の音声は同時に 1 台しか鳴りま�
 
 ```
 ~/Library/Application Support/AudioRouting/Remote/status.json      アプリが書く（変化したときだけ）
-~/Library/Application Support/AudioRouting/Remote/requests/*.json   ほかのプログラムが置く（1秒ごとに読んで削除）
+~/Library/Application Support/AudioRouting/Remote/requests/*.json   ほかのプログラムが置く（置かれるとすぐに読んで削除）
 ```
 
 - `status.json`: `devices`（`uid`・`name`）、`apps`（`bundleID`・`name`・`running`・`playing`・`deviceUID`・`state`・`message`）、

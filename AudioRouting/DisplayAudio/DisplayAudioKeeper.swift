@@ -11,6 +11,9 @@ import os
 @MainActor
 final class DisplayAudioKeeper {
     static let interval: TimeInterval = 0.5
+    /// While no display plays there is nothing to check; Core Audio says when one starts. This is
+    /// only a safety net.
+    static let idleInterval: TimeInterval = 10
     /// An engine that is open but has not moved for this long is stuck (it normally moves every 0.26 s).
     static let stuckTime: TimeInterval = 1
     /// Waits after each restart in a row that did not help; the last one repeats.
@@ -31,6 +34,12 @@ final class DisplayAudioKeeper {
     private let competing: @MainActor () -> [AudioOutputDevice]
     private let hardware: DisplayAudioHardware
     private let scheduler: Scheduler
+    /// Calls the handler whenever the device starts or stops; nil if that cannot be observed.
+    typealias RunningObserver = @MainActor (_ device: AudioOutputDevice, _ handler: @escaping @MainActor () -> Void) -> AudioObservation?
+
+    private let observeRunning: RunningObserver
+    private var observations: [String: (objectID: AudioObjectID, observation: AudioObservation?)] = [:]
+    private var isAsleep = false
     private let onRestart: @MainActor (_ deviceUID: String) -> Void
     private let onRestarted: @MainActor (_ deviceUID: String) -> Void
     private let onRecovered: @MainActor (_ deviceUID: String) -> Void
@@ -47,6 +56,7 @@ final class DisplayAudioKeeper {
     /// displays if only one of them can play at a time.
     init(displays: @escaping @MainActor () -> [AudioOutputDevice],
          competing: @escaping @MainActor () -> [AudioOutputDevice] = { [] }, hardware: DisplayAudioHardware, scheduler: Scheduler,
+         observeRunning: @escaping RunningObserver = { _, _ in nil },
          onRestart: @escaping @MainActor (_ deviceUID: String) -> Void = { _ in },
          onRestarted: @escaping @MainActor (_ deviceUID: String) -> Void = { _ in },
          onRecovered: @escaping @MainActor (_ deviceUID: String) -> Void) {
@@ -54,35 +64,52 @@ final class DisplayAudioKeeper {
         self.competing = competing
         self.hardware = hardware
         self.scheduler = scheduler
+        self.observeRunning = observeRunning
         self.onRestart = onRestart
         self.onRestarted = onRestarted
         self.onRecovered = onRecovered
     }
 
     func start() {
+        schedule(after: Self.interval)
+    }
+
+    private func schedule(after delay: TimeInterval) {
         timer?.cancel()
-        timer = scheduler.schedule(after: Self.interval) { [weak self] in
-            self?.check()
-            self?.start()
+        timer = scheduler.schedule(after: delay) { [weak self] in
+            guard let self else { return }
+            isAsleep = check()
+            schedule(after: isAsleep ? Self.idleInterval : Self.interval)
         }
+    }
+
+    private func runningChanged() {
+        guard isAsleep, timer != nil else { return }
+        isAsleep = false
+        schedule(after: 0)
     }
 
     func stop() {
         timer?.cancel()
         timer = nil
         watches = [:]
+        observations.values.forEach { $0.observation?.invalidate() }
+        observations = [:]
     }
 
     /// Devices came or went, or the Mac woke: a display that could not be revived gets a fresh
     /// start, and idle displays are prepared before anything is started on them.
     func devicesChanged() {
         ready = [:]
-        prepareIdleDisplays()
+        hardware.devicesChanged()
+        let competing = competing()
+        prepareIdleDisplays(competing, samples: samples(of: competing))
         hardware.waitForRestarts(timeout: Self.prepareTimeout)
         for uid in watches.keys {
             watches[uid]?.restarts = 0
             watches[uid]?.nextRestart = 0
         }
+        if isAsleep { runningChanged() }
     }
 
     /// Sound is about to move to this display. Prepares it even if that was done before: another
@@ -94,19 +121,40 @@ final class DisplayAudioKeeper {
         hardware.waitForRestarts(timeout: Self.prepareTimeout)
     }
 
-    func check() {
+    /// Returns true if nothing needs watching until a display starts playing.
+    @discardableResult
+    func check() -> Bool {
         let devices = displays()
+        let competing = competing()
+        let all = competing + devices.filter { device in !competing.contains { $0.uid == device.uid } }
+        // Read once, used for both.
+        let samples = samples(of: all)
+        observe(all)
         let uids = Set(devices.map(\.uid))
         watches = watches.filter { uids.contains($0.key) }
-        for device in devices { check(device) }
-        prepareIdleDisplays()
+        for device in devices { check(device, sample: samples[device.uid]) }
+        prepareIdleDisplays(competing, samples: samples)
+        return !isRestarting && all.allSatisfy { observations[$0.uid]?.observation != nil }
+            && !samples.values.contains(where: \.isRunning)
     }
 
-    private func prepareIdleDisplays() {
-        let devices = competing()
-        let samples = Dictionary(devices.compactMap { device in
+    private func samples(of devices: [AudioOutputDevice]) -> [String: DisplayEngineSample] {
+        Dictionary(devices.compactMap { device in
             hardware.sample(deviceUID: device.uid).map { (device.uid, $0) }
         }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func observe(_ devices: [AudioOutputDevice]) {
+        for (uid, entry) in observations where !devices.contains(where: { $0.uid == uid && $0.objectID == entry.objectID }) {
+            entry.observation?.discard()
+            observations[uid] = nil
+        }
+        for device in devices where observations[device.uid] == nil {
+            observations[device.uid] = (device.objectID, observeRunning(device) { [weak self] in self?.runningChanged() })
+        }
+    }
+
+    private func prepareIdleDisplays(_ devices: [AudioOutputDevice], samples: [String: DisplayEngineSample]) {
         let played = devices.filter { device in
             guard let now = samples[device.uid], let last = lastSamples[device.uid] else { return false }
             return now.transferCount != last.transferCount && (now.isRunning || last.isRunning)
@@ -126,8 +174,8 @@ final class DisplayAudioKeeper {
         }
     }
 
-    private func check(_ device: AudioOutputDevice) {
-        guard let sample = hardware.sample(deviceUID: device.uid) else { return }
+    private func check(_ device: AudioOutputDevice, sample: DisplayEngineSample?) {
+        guard let sample else { return }
         guard var watch = watches[device.uid], watch.device.objectID == device.objectID else {
             watches[device.uid] = Watch(device: device, transferCount: sample.transferCount)
             return

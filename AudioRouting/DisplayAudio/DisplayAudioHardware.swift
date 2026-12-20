@@ -18,6 +18,8 @@ protocol DisplayAudioHardware: AnyObject {
     func sample(deviceUID: String) -> DisplayEngineSample?
     /// Makes the driver set up the display's audio link again, without touching the picture.
     func restartLink(of device: AudioOutputDevice, completion: @escaping @MainActor (Bool) -> Void)
+    /// Devices came or went: which driver belongs to which display may have changed.
+    func devicesChanged()
     /// Blocks until the restarts asked for so far are done, or for `timeout`.
     func waitForRestarts(timeout: TimeInterval)
 }
@@ -28,19 +30,47 @@ final class DCPDisplayAudioHardware: DisplayAudioHardware {
     private nonisolated static let queue = DispatchQueue(label: "local.audiorouting.display-link")
     private nonisolated static let logger = Logger(subsystem: "local.audiorouting", category: "DisplayAudio")
 
+    /// The driver of each display, found once: searching the registry costs far more than reading.
+    private var services: [String: io_service_t] = [:]
+
+    func devicesChanged() {
+        services.values.forEach { IOObjectRelease($0) }
+        services = [:]
+    }
+
     func sample(deviceUID: String) -> DisplayEngineSample? {
+        if let service = services[deviceUID] {
+            if let sample = Self.read(service) { return sample }
+            IOObjectRelease(service)
+            services[deviceUID] = nil
+        }
+        guard let service = Self.findDriver(of: deviceUID) else { return nil }
+        guard let sample = Self.read(service) else {
+            IOObjectRelease(service)
+            return nil
+        }
+        services[deviceUID] = service
+        return sample
+    }
+
+    private static func property(_ service: io_service_t, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+
+    private static func read(_ service: io_service_t) -> DisplayEngineSample? {
+        guard let running = property(service, "is running") as? Bool, let count = property(service, "TransferCount") as? Int else { return nil }
+        return DisplayEngineSample(isRunning: running, transferCount: count)
+    }
+
+    /// The caller releases the result.
+    private static func findDriver(of deviceUID: String) -> io_service_t? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVAudioDriver"), &iterator) == KERN_SUCCESS
         else { return nil }
         defer { IOObjectRelease(iterator) }
         while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            func property(_ key: String) -> Any? {
-                IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-            }
-            guard property("device UID") as? String == deviceUID else { continue }
-            guard let running = property("is running") as? Bool, let count = property("TransferCount") as? Int else { return nil }
-            return DisplayEngineSample(isRunning: running, transferCount: count)
+            if property(service, "device UID") as? String == deviceUID { return service }
+            IOObjectRelease(service)
         }
         return nil
     }

@@ -352,9 +352,8 @@ final class ProcessRouter: ActiveAudioRoute {
     nonisolated static func makeIOBlock(tapStreamCount: Int, stereo: StereoPair, gain: GainRamp = GainRamp(), meter: PeakMeter?) -> AudioDeviceIOBlock {
         { _, input, _, output, _ in
             let skip = max(0, Int(input.pointee.mNumberBuffers) - tapStreamCount)
-            AudioBufferCopy.copy(from: input, to: output, skipInputBuffers: skip, stereo: stereo)
             let (from, to) = gain.next()
-            AudioBufferCopy.applyGain(to: output, from: from, to: to)
+            AudioBufferCopy.render(from: input, to: output, skipInputBuffers: skip, stereo: stereo, gainFrom: from, gainTo: to)
             if let meter {
                 meter.record(AudioBufferCopy.peak(of: output))
             }

@@ -79,6 +79,9 @@ final class RemoteControl {
     private let pid: Int32
     private var lastWritten: RemoteStatus?
     private var timer: Timer?
+    private var requestsWatcher: DispatchSourceFileSystemObject?
+    private var retry: DispatchWorkItem?
+    private var isTracking = false
     private let logger = Logger(subsystem: "local.audiorouting", category: "RemoteControl")
 
     /// Number of times status.json was written (for tests).
@@ -99,18 +102,82 @@ final class RemoteControl {
         self.pid = pid
     }
 
-    /// Polls once a second. Requests are rare and tiny, so polling is simpler than FSEvents.
-    func start(interval: TimeInterval = 1) {
+    /// Reacts to changes: the kernel reports new requests, Observation reports a new status. The
+    /// slow poll is only a safety net (e.g. someone deleted status.json).
+    func start(interval: TimeInterval = 30) {
         tick()
+        watchRequests()
+        trackStatus()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+            MainActor.assumeIsolated {
+                self?.tick()
+                self?.watchRequests()
+            }
         }
-        timer?.tolerance = interval / 10
+        timer?.tolerance = interval / 3
+    }
+
+    private func watchRequests() {
+        guard requestsWatcher == nil else { return }
+        let descriptor = open(requestsURL.path, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let watcher = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor, eventMask: [.write, .delete, .rename, .revoke], queue: .main
+        )
+        watcher.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.requestsChanged() }
+        }
+        watcher.setCancelHandler { close(descriptor) }
+        requestsWatcher = watcher
+        watcher.resume()
+    }
+
+    private func requestsChanged() {
+        guard let watcher = requestsWatcher else { return }
+        if !watcher.data.isDisjoint(with: [.delete, .rename, .revoke]) {
+            // The folder is gone or elsewhere: make and watch a new one.
+            watcher.cancel()
+            requestsWatcher = nil
+            tick()
+            watchRequests()
+            return
+        }
+        // Noticed the moment the file appears, so its contents may still be on the way.
+        if !processRequests(leavingUnreadable: true) {
+            retry?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            retry = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
+        }
+        writeStatusIfChanged()
+    }
+
+    /// Writes the status soon after anything it is made of changes. Several changes in a row are
+    /// written once.
+    private func trackStatus() {
+        isTracking = true
+        withObservationTracking {
+            _ = currentStatus()
+        } onChange: { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                MainActor.assumeIsolated {
+                    guard let self, self.isTracking else { return }
+                    self.trackStatus()
+                    self.writeStatusIfChanged()
+                }
+            }
+        }
     }
 
     /// Stops polling and removes status.json, so readers can tell the app is not running.
     func stop() {
+        isTracking = false
+        retry?.cancel()
+        requestsWatcher?.cancel()
+        requestsWatcher = nil
         timer?.invalidate()
         timer = nil
         try? fileManager.removeItem(at: statusURL)
@@ -126,11 +193,19 @@ final class RemoteControl {
 
     // MARK: Requests
 
-    func processRequests() {
-        guard let names = try? fileManager.contentsOfDirectory(atPath: requestsURL.path) else { return }
+    /// With `leavingUnreadable`, requests that make no sense (yet) are left for the next time, and
+    /// the result is false if there were any.
+    @discardableResult
+    func processRequests(leavingUnreadable: Bool = false) -> Bool {
+        guard let names = try? fileManager.contentsOfDirectory(atPath: requestsURL.path) else { return true }
+        var readAll = true
         for name in names.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
             let url = requestsURL.appendingPathComponent(name)
             let data = try? Data(contentsOf: url)
+            if leavingUnreadable, data.flatMap(Self.parseRequest) == nil {
+                readAll = false
+                continue
+            }
             try? fileManager.removeItem(at: url)
             guard let data, data.count <= Self.maxRequestSize,
                   let request = Self.parseRequest(data)
@@ -147,6 +222,7 @@ final class RemoteControl {
                 router.setSoftwareVolume(request.volume, muted: request.muted)
             }
         }
+        return readAll
     }
 
     /// Decodes and validates a request. An empty device UID means the default output.

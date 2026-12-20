@@ -10,7 +10,11 @@ private final class MockDisplayHardware: DisplayAudioHardware {
     /// Called for each restart, e.g. to make the engine run again.
     var onRestart: (@MainActor (String) -> Void)?
 
-    func sample(deviceUID: String) -> DisplayEngineSample? { samples[deviceUID] }
+    private(set) var sampleCount = 0
+    func sample(deviceUID: String) -> DisplayEngineSample? {
+        sampleCount += 1
+        return samples[deviceUID]
+    }
     func restartLink(of device: AudioOutputDevice, completion: @escaping @MainActor (Bool) -> Void) {
         restarts.append(device.uid)
         onRestart?(device.uid)
@@ -18,6 +22,8 @@ private final class MockDisplayHardware: DisplayAudioHardware {
     }
 
     private(set) var waits = 0
+    private(set) var deviceChanges = 0
+    func devicesChanged() { deviceChanges += 1 }
     func waitForRestarts(timeout: TimeInterval) { waits += 1 }
 
     func set(_ uid: String, running: Bool, count: Int) {
@@ -159,6 +165,41 @@ final class DisplayAudioKeeperTests: XCTestCase {
         keeper.prepare(.mock(1, "monitor", isDisplay: true))
         keeper.prepare(.mock(3, "speakers"))
         XCTAssertEqual(hardware.restarts.count, before + 1)
+    }
+
+    func testChecksRestWhileNothingPlaysAndResumeAtOnce() throws {
+        keeper.stop()
+        var started: (@MainActor () -> Void)?
+        let monitor = AudioOutputDevice.mock(1, "monitor", isDisplay: true), elgato = AudioOutputDevice.mock(2, "elgato", isDisplay: true)
+        displays = [monitor]
+        keeper = DisplayAudioKeeper(displays: { [unowned self] in self.displays }, competing: { [monitor, elgato] }, hardware: hardware,
+                                    scheduler: scheduler, observeRunning: { device, handler in
+                                        if device.uid == "monitor" { started = handler }
+                                        return AudioObservation {}
+                                    }, onRecovered: { [unowned self] in self.recovered.append($0) })
+        hardware.set("monitor", running: false, count: 3)
+        hardware.set("elgato", running: false, count: 3)
+        keeper.start()
+        run(5)
+        XCTAssertEqual(hardware.restarts.sorted(), ["elgato", "monitor"], "prepared before resting")
+        let before = hardware.sampleCount
+        run(60)
+        XCTAssertLessThanOrEqual(hardware.sampleCount - before, 14)
+
+        // Starts and is stuck at once: noticed as fast as ever.
+        hardware.set("monitor", running: true, count: 3)
+        try XCTUnwrap(started)()
+        for _ in 0..<4 { scheduler.advance(by: 0.5) }
+        XCTAssertEqual(hardware.restarts.count, 3)
+        XCTAssertEqual(hardware.restarts.last, "monitor")
+    }
+
+    func testDisplayIsReadOncePerCheck() {
+        makeCompeting()
+        run(5, moving: true)
+        let before = hardware.sampleCount
+        for _ in 0..<10 { hardware.move("monitor"); scheduler.advance(by: 0.5) }
+        XCTAssertEqual(hardware.sampleCount - before, 20)
     }
 
     func testCounterResetByPreparingIsNotTakenForPlaying() {

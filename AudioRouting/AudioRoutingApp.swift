@@ -93,6 +93,9 @@ final class AppModel {
             displays: { [routingManager] in routingManager.displaysInUse },
             competing: { [routingManager] in routingManager.competingDisplays },
             hardware: DCPDisplayAudioHardware(), scheduler: scheduler,
+            observeRunning: { device, handler in
+                CoreAudioProperty.listen(device.objectID, kAudioDevicePropertyDeviceIsRunningSomewhere, handler: handler)
+            },
             onRestart: { [routingManager] in routingManager.displayRestarting(uid: $0) },
             onRestarted: { [routingManager] in routingManager.displayRestarted(uid: $0) },
             onRecovered: { [routingManager] in routingManager.displayRecovered(uid: $0) }
