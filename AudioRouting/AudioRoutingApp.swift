@@ -106,7 +106,7 @@ final class AppModel {
         displayKeeper.start()
         self.displayKeeper = displayKeeper
         routingManager.onDeviceSetChange = { [weak displayKeeper] in displayKeeper?.devicesChanged() }
-        routingManager.prepareDisplay = { [weak displayKeeper] in displayKeeper?.prepare($0) }
+        routingManager.prepareDisplay = { [weak displayKeeper] in displayKeeper?.prepare($0, takesOver: $1) }
 
         routingManager.reconcile()
         updatePermissionPolling(routingManager.permissionStatus)

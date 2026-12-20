@@ -181,6 +181,23 @@ final class DisplayAudioKeeperTests: XCTestCase {
         XCTAssertEqual(hardware.restarts.count, before + 1)
     }
 
+    /// There and straight back: the display may still be open from the last time. Unprepared, its
+    /// start would silence both displays for 10 s.
+    func testDisplayTakingOverIsPreparedEvenIfStillOpen() {
+        keeper.stop()
+        var events: [String] = []
+        let all = [AudioOutputDevice.mock(1, "monitor", isDisplay: true), .mock(2, "elgato", isDisplay: true)]
+        keeper = DisplayAudioKeeper(displays: { [unowned self] in self.displays }, competing: { all }, hardware: hardware, scheduler: scheduler,
+                                    onRestart: { events.append("restart \($0)") }, onRestarted: { events.append("done \($0)") }, onRecovered: { _ in })
+        hardware.set("monitor", running: true, count: 0)
+        hardware.set("elgato", running: true, count: 0)
+        keeper.prepare(all[1])
+        XCTAssertEqual(hardware.restarts, [], "it may be the one that plays")
+        keeper.prepare(all[1], takesOver: true)
+        XCTAssertEqual(hardware.restarts, ["elgato"])
+        XCTAssertEqual(events, ["restart elgato", "done elgato"], "routes wait meanwhile")
+    }
+
     func testChecksRestWhileNothingPlaysAndResumeAtOnce() throws {
         keeper.stop()
         var started: (@MainActor () -> Void)?
@@ -339,6 +356,7 @@ final class OneDisplayTests: XCTestCase {
         var prepared: [String] = []
         manager.prepareDisplay = { [unowned self] in
             XCTAssertNotEqual(self.system.defaultUID, $0.uid)
+            XCTAssertTrue($1, "another display has played until now")
             prepared.append($0.uid)
         }
         manager.setOutput(app: chrome, deviceUID: "elgato")
@@ -481,7 +499,7 @@ final class OneDisplayTests: XCTestCase {
         let old = try XCTUnwrap(factory.runningVolume.first)
         XCTAssertEqual(old.settleTime, 0, "the display was playing already")
         var mutedBeforePreparing: Bool?
-        manager.prepareDisplay = { _ in mutedBeforePreparing = old.gain == 0 }
+        manager.prepareDisplay = { _, _ in mutedBeforePreparing = old.gain == 0 }
         manager.setOutput(app: chrome, deviceUID: "elgato")
         XCTAssertEqual(mutedBeforePreparing, true)
         XCTAssertTrue(old.isStopped)

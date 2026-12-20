@@ -103,7 +103,7 @@ final class RoutingManager {
     /// Called when devices were added, removed or reconnected.
     @ObservationIgnored var onDeviceSetChange: (@MainActor () -> Void)?
     /// Called right before the default output moves to a display.
-    @ObservationIgnored var prepareDisplay: (@MainActor (AudioOutputDevice) -> Void)?
+    @ObservationIgnored var prepareDisplay: (@MainActor (_ device: AudioOutputDevice, _ takesOver: Bool) -> Void)?
 
     @ObservationIgnored let deviceMonitor: AudioDeviceMonitor
     @ObservationIgnored let processMonitor: AudioProcessMonitor
@@ -445,7 +445,7 @@ final class RoutingManager {
     func restoreDefaultOutput() {
         moveSystemSounds(busy: [], to: nil)
         guard let uid = settings.displacedDefaultUID, let device = deviceMonitor.device(uid: uid) else { return }
-        changeDefaultOutput(to: device, displacing: nil)
+        changeDefaultOutput(to: device, displacing: nil, previousDisplay: playingDisplayUID)
     }
 
     /// The user picked another default output in macOS: it counts as their latest choice.
@@ -476,13 +476,14 @@ final class RoutingManager {
             routeTargets: permissionStatus == .authorized ? Set(running.compactMap { settings.routes[$0] }) : [],
             preferred: settings.preferredDisplayUID
         )
+        let previous = playingDisplayUID
         if winner != playingDisplayUID { playingDisplayUID = winner }
         let busy = winner.map { displays.subtracting([$0]) } ?? []
         if let displaced, !busy.contains(displaced.uid) {
-            changeDefaultOutput(to: displaced, displacing: nil)
+            changeDefaultOutput(to: displaced, displacing: nil, previousDisplay: previous)
         } else if let current = deviceMonitor.defaultOutputUID, busy.contains(current),
                   let device = winner.flatMap(deviceMonitor.device(uid:)) {
-            changeDefaultOutput(to: device, displacing: displaced?.uid ?? current)
+            changeDefaultOutput(to: device, displacing: displaced?.uid ?? current, previousDisplay: previous)
         }
         moveSystemSounds(busy: busy, to: winner.flatMap(deviceMonitor.device(uid:)))
         return busy
@@ -507,11 +508,11 @@ final class RoutingManager {
         store.save(settings)
     }
 
-    private func changeDefaultOutput(to device: AudioOutputDevice, displacing displaced: String?) {
+    private func changeDefaultOutput(to device: AudioOutputDevice, displacing displaced: String?, previousDisplay: String?) {
         if device.uid != deviceMonitor.defaultOutputUID {
             // Fades out while the display is prepared, instead of breaking off when the apps move.
             if volumeRouteDeviceUID != device.uid { volumeRoute?.setGain(0) }
-            if device.isDisplay { prepareDisplay?(device) }
+            if device.isDisplay { prepareDisplay?(device, previousDisplay != nil && previousDisplay != device.uid) }
             guard deviceMonitor.setDefaultOutput(device) else { return }
             logger.notice("default output -> \(device.name, privacy: .public)\(displaced == nil ? "" : " (standing in)", privacy: .public)")
             lastSystemChange = scheduler.now

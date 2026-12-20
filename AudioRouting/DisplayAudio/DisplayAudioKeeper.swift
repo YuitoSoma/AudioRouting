@@ -114,10 +114,20 @@ final class DisplayAudioKeeper {
 
     /// Sound is about to move to this display. Prepares it even if that was done before: another
     /// display may have started since the last check.
-    func prepare(_ device: AudioOutputDevice) {
-        guard competing().contains(device), hardware.sample(deviceUID: device.uid)?.isRunning == false else { return }
+    /// - takesOver: another display has played until now. If this one is open all the same, it is
+    ///   stuck (e.g. left over from a switch there and back), and starting it unprepared would
+    ///   silence both for 10 s; so it is restarted like any stuck display.
+    func prepare(_ device: AudioOutputDevice, takesOver: Bool = false) {
+        guard competing().contains(device), let sample = hardware.sample(deviceUID: device.uid),
+              takesOver || !sample.isRunning else { return }
         ready[device.uid] = device.objectID
-        hardware.restartLink(of: device) { _ in }
+        if sample.isRunning {
+            logger.notice("\(device.name, privacy: .public): still open from before; restarting its link")
+            onRestart(device.uid)
+            hardware.restartLink(of: device) { [weak self] _ in self?.onRestarted(device.uid) }
+        } else {
+            hardware.restartLink(of: device) { _ in }
+        }
         hardware.waitForRestarts(timeout: Self.prepareTimeout)
     }
 
