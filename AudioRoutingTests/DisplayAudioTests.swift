@@ -401,6 +401,11 @@ final class OneDisplayTests: XCTestCase {
             scheduler.advance(by: 1)
             try XCTUnwrap(factory.runningVolume.first).interrupt()
             try XCTUnwrap(factory.running.first).interrupt()
+            manager.displayRecovered(uid: "monitor")
+            XCTAssertTrue(factory.runningVolume.isEmpty && factory.running.isEmpty, "not while the link is being restarted")
+            manager.displayRestarted(uid: "monitor")
+            XCTAssertTrue(factory.runningVolume.isEmpty && factory.running.isEmpty, "nor until it has settled")
+            scheduler.advance(by: RoutingManager.linkSettleTime)
             XCTAssertEqual(factory.runningVolume.count, 1)
             XCTAssertEqual(factory.running.count, 1)
             XCTAssertNil(manager.failure(for: chrome))
@@ -412,6 +417,18 @@ final class OneDisplayTests: XCTestCase {
         XCTAssertNil(manager.failure(for: chrome), "it ran for a while")
         factory.running.first?.interrupt()
         XCTAssertNotNil(manager.failure(for: chrome))
+    }
+
+    func testOtherOutputsAreNotHeldBackAndAnUnfinishedRestartGivesUp() throws {
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        let manager = makeManager()
+        manager.displayRestarting(uid: "monitor")
+        try XCTUnwrap(factory.runningVolume.first).interrupt()
+        manager.setOutput(app: music, deviceUID: "speakers")
+        XCTAssertEqual(factory.running.map(\.deviceUID), ["speakers"])
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+        scheduler.advance(by: RoutingManager.maximumHoldTime)
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["monitor"])
     }
 
     func testOldSettingsStillLoad() throws {

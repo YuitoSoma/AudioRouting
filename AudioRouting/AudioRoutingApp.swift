@@ -94,6 +94,7 @@ final class AppModel {
             competing: { [routingManager] in routingManager.competingDisplays },
             hardware: DCPDisplayAudioHardware(), scheduler: scheduler,
             onRestart: { [routingManager] in routingManager.displayRestarting(uid: $0) },
+            onRestarted: { [routingManager] in routingManager.displayRestarted(uid: $0) },
             onRecovered: { [routingManager] in routingManager.displayRecovered(uid: $0) }
         )
         // Before the first reconcile, which may start sound on a display that is idle now.

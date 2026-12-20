@@ -32,6 +32,7 @@ final class DisplayAudioKeeper {
     private let hardware: DisplayAudioHardware
     private let scheduler: Scheduler
     private let onRestart: @MainActor (_ deviceUID: String) -> Void
+    private let onRestarted: @MainActor (_ deviceUID: String) -> Void
     private let onRecovered: @MainActor (_ deviceUID: String) -> Void
     private var watches: [String: Watch] = [:]
     private var isRestarting = false
@@ -47,12 +48,14 @@ final class DisplayAudioKeeper {
     init(displays: @escaping @MainActor () -> [AudioOutputDevice],
          competing: @escaping @MainActor () -> [AudioOutputDevice] = { [] }, hardware: DisplayAudioHardware, scheduler: Scheduler,
          onRestart: @escaping @MainActor (_ deviceUID: String) -> Void = { _ in },
+         onRestarted: @escaping @MainActor (_ deviceUID: String) -> Void = { _ in },
          onRecovered: @escaping @MainActor (_ deviceUID: String) -> Void) {
         self.displays = displays
         self.competing = competing
         self.hardware = hardware
         self.scheduler = scheduler
         self.onRestart = onRestart
+        self.onRestarted = onRestarted
         self.onRecovered = onRecovered
     }
 
@@ -159,6 +162,9 @@ final class DisplayAudioKeeper {
         isRestarting = true
         logger.notice("\(device.name, privacy: .public): audio engine stuck; restarting its link (try \(watch.restarts, privacy: .public))")
         onRestart(device.uid)
-        hardware.restartLink(of: device) { [weak self] _ in self?.isRestarting = false }
+        hardware.restartLink(of: device) { [weak self] _ in
+            self?.isRestarting = false
+            self?.onRestarted(device.uid)
+        }
     }
 }

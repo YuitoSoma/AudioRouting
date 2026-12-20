@@ -114,6 +114,7 @@ final class RoutingManager {
     @ObservationIgnored private let onlyOneDisplayPlays: Bool
     @ObservationIgnored private var lastDefaultUID: String?
     @ObservationIgnored private var linkRestarts: [String: TimeInterval] = [:]
+    @ObservationIgnored private var heldDisplays: [String: ScheduledTask] = [:]
     /// When the set of devices last changed, or this app changed the default output.
     @ObservationIgnored private var lastSystemChange: TimeInterval = -.infinity
     @ObservationIgnored private var routers: [String: ActiveAudioRoute] = [:]
@@ -356,7 +357,7 @@ final class RoutingManager {
         for route in plan.update {
             updateRouter(route)
         }
-        for route in plan.create where !isWaitingForRetry(route.bundleID) {
+        for route in plan.create where !isWaitingForRetry(route.bundleID) && heldDisplays[route.deviceUID] == nil {
             startRouter(route)
         }
         reconcileVolumeRoute(rebuild: deviceMonitor.defaultOutputUID.map(rebuildUIDs.contains) ?? false)
@@ -382,10 +383,30 @@ final class RoutingManager {
 
     /// Routes to a display stop when its audio link is restarted; for this long that is expected.
     static let linkRestartTime: TimeInterval = 5
+    /// Core Audio is still reconfiguring the display for about 0.1 s after the format reads back.
+    static let linkSettleTime: TimeInterval = 0.2
+    /// Never hold routes back longer than this, even if Core Audio does not answer.
+    static let maximumHoldTime: TimeInterval = 15
 
-    /// The display's audio link is about to be restarted.
+    /// The display's audio link is about to be restarted. No route is started on it until that is
+    /// done: starting one while Core Audio reconfigures the device can block both for 10 s.
     func displayRestarting(uid: String) {
         linkRestarts[uid] = scheduler.now
+        holdRoutes(to: uid, for: Self.maximumHoldTime)
+    }
+
+    func displayRestarted(uid: String) {
+        guard heldDisplays[uid] != nil else { return }
+        linkRestarts[uid] = scheduler.now
+        holdRoutes(to: uid, for: Self.linkSettleTime)
+    }
+
+    private func holdRoutes(to uid: String, for time: TimeInterval) {
+        heldDisplays[uid]?.cancel()
+        heldDisplays[uid] = scheduler.schedule(after: time) { [weak self] in
+            self?.heldDisplays[uid] = nil
+            self?.reconcile()
+        }
     }
 
     private func isRestarting(_ uid: String) -> Bool {
@@ -501,6 +522,7 @@ final class RoutingManager {
         } else if volumeWaitingForRetry {
             return
         }
+        guard heldDisplays[uid] == nil else { return }
         startVolumeRoute(device: device, excluded: excluded, gain: gain)
     }
 
@@ -550,7 +572,7 @@ final class RoutingManager {
         let ranFor = scheduler.now - volumeRouteStartTime
         logger.error("volume route interrupted after \(ranFor, privacy: .public) s (device ran: \(hasRunIO, privacy: .public))")
         stopVolumeRoute()
-        // Without a delay: until the route is back, apps play at full volume.
+        // Expected: it comes back as soon as the restart is done.
         if isRestarting(deviceUID) {
             reconcile()
         } else if hasRunIO, ranFor >= Self.stableRunTime {
