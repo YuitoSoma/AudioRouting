@@ -289,6 +289,30 @@ final class SoftwareVolumeTests: XCTestCase {
         XCTAssertEqual(coveredBefore, true)
     }
 
+    /// The only app that plays moves to its own route and back: no cut in the middle of a wave.
+    func testVolumeRouteDipsWhileTheOnlyPlayingAppJoinsOrLeaves() throws {
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        system.processes = [.mock(10, pid: 100, "com.spotify.client"), .mock(20, pid: 200, "us.zoom.xos", playing: false)]
+        let manager = makeManager()
+        let route = try XCTUnwrap(factory.runningVolume.first)
+        for step in ["headphones", nil] as [String?] {
+            if let step { manager.setOutput(app: "com.spotify.client", deviceUID: step) } else { manager.revertToDefault(app: "com.spotify.client") }
+            XCTAssertEqual(route.gain, 0)
+            manager.setSoftwareVolume(60)
+            XCTAssertEqual(route.gain, 0, "still on the way")
+            scheduler.advance(by: RoutingManager.volumeDipTime)
+            XCTAssertEqual(route.gain, SoftwareVolume.gain(volume: 60, muted: false), accuracy: 0.0001)
+        }
+        XCTAssertFalse(route.isStopped)
+    }
+
+    func testVolumeRouteDoesNotDipWhileOthersPlay() throws {
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        let manager = makeManager()
+        manager.setOutput(app: "com.spotify.client", deviceUID: "headphones")
+        XCTAssertFalse(factory.events.contains { $0.hasPrefix("mute") }, "Zoom plays through it")
+    }
+
     func testNewRouteSettlesThenFadesInFromTheFirstSound() {
         let ramp = GainRamp(0.5, start: StartFade(settleFrames: 1000, waitFrames: 5000, fadeFrames: 1000))
         for _ in 0..<2 { XCTAssertEqual(ramp.next(frames: 500, hasSound: true).to, 0, "settling") }

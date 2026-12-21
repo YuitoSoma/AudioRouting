@@ -114,6 +114,8 @@ final class RoutingManager {
     @ObservationIgnored private let onlyOneDisplayPlays: Bool
     @ObservationIgnored private var lastDefaultUID: String?
     @ObservationIgnored private var systemSoundStandInUID: String?
+    /// Pending while the volume route is silent for an app that joins or leaves it.
+    @ObservationIgnored private var volumeDip: ScheduledTask?
     @ObservationIgnored private var defaultSwitch: (uid: String, time: TimeInterval)?
     @ObservationIgnored private var linkRestarts: [String: TimeInterval] = [:]
     @ObservationIgnored private var heldDisplays: [String: ScheduledTask] = [:]
@@ -358,6 +360,7 @@ final class RoutingManager {
             plan.update.removeAll { rebuildUIDs.contains($0.deviceUID) }
         }
 
+        dipVolumeRoute(joining: plan.destroy, leaving: plan.create)
         // Stopped last: until the volume route covers the app, it would play at full volume.
         let leaving = plan.destroy.compactMap { forgetRouter(bundleID: $0.bundleID) }
         for route in plan.update {
@@ -368,6 +371,26 @@ final class RoutingManager {
         }
         reconcileVolumeRoute(rebuild: deviceMonitor.defaultOutputUID.map(rebuildUIDs.contains) ?? false)
         leaving.forEach { $0.stop() }
+    }
+
+    /// Long enough for the tap's change to pass through the volume route.
+    static let volumeDipTime: TimeInterval = 0.1
+
+    /// An app that joins or leaves the volume route starts or ends there in the middle of a wave.
+    /// If nothing else plays through it, the route fades out for the change and in again after it.
+    private func dipVolumeRoute(joining: [DesiredRoute], leaving: [DesiredRoute]) {
+        let moving = joining + leaving.filter { activeRoutes[$0.bundleID] == nil }
+        guard !moving.isEmpty, let volumeRoute, volumeRouteDeviceUID == deviceMonitor.defaultOutputUID else { return }
+        let ids = Set(moving.flatMap(\.processObjectIDs))
+        let playing = Set(processMonitor.processes.filter(\.isRunningOutput).map(\.objectID))
+        guard !playing.isDisjoint(with: ids), playing.subtracting(ids).isSubset(of: volumeRouteExcluded) else { return }
+        volumeRoute.setGain(0)
+        volumeDip?.cancel()
+        volumeDip = scheduler.schedule(after: Self.volumeDipTime) { [weak self] in
+            guard let self else { return }
+            self.volumeDip = nil
+            if self.volumeRouteDeviceUID == self.deviceMonitor.defaultOutputUID { self.volumeRoute?.setGain(self.currentGain) }
+        }
     }
 
     // MARK: Displays
@@ -555,7 +578,7 @@ final class RoutingManager {
         let gain = currentGain
         let excluded = Array(Set(activeRoutes.values.flatMap(\.processObjectIDs))).sorted()
         if let route = volumeRoute, volumeRouteDeviceUID == uid, !rebuild {
-            route.setGain(gain)
+            if volumeDip == nil { route.setGain(gain) }
             guard excluded != volumeRouteExcluded else { return }
             do {
                 try route.updateProcesses(excluded)
