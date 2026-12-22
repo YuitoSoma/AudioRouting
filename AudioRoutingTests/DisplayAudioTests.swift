@@ -527,6 +527,67 @@ final class OneDisplayTests: XCTestCase {
         XCTAssertTrue(factory.events.contains("mute \(SoftwareVolume.routeName) monitor"))
     }
 
+    private func player(_ isPlaying: Bool) -> AudioProcess {
+        AudioProcess(objectID: 70, pid: 700, bundleID: "com.example.player", isRunningOutput: isPlaying)
+    }
+
+    /// At volume 100 nothing else would keep the sound silent while the new display settles.
+    func testSwitchAtFullVolumeIsCoveredUntilNothingPlays() throws {
+        system.processes = [player(true)]
+        store.stored = AppRoutingSettings()
+        let manager = makeManager()
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+        manager.setOutput(app: "com.example.player", deviceUID: "elgato")
+        let cover = try XCTUnwrap(factory.runningVolume.first)
+        XCTAssertEqual(cover.deviceUID, "elgato")
+        XCTAssertEqual(cover.gain, 1)
+        XCTAssertEqual(cover.settleTime, RoutingManager.displaySettleTime)
+        XCTAssertEqual(manager.softwareVolumeState, .off, "the volume itself is not in use")
+
+        // The app stops and starts its sound while it moves.
+        system.processes = [player(false)]
+        system.notifyProcesses()
+        XCTAssertFalse(cover.isStopped)
+        system.processes = [player(true)]
+        system.notifyProcesses()
+        scheduler.advance(by: RoutingManager.switchCoverTime)
+        XCTAssertFalse(cover.isStopped, "taking it away while something plays would be heard")
+
+        // The next switch can fade out, as a route is there.
+        manager.revertToDefault(app: "com.example.player")
+        XCTAssertTrue(cover.isStopped)
+        XCTAssertTrue(factory.events.contains("mute \(SoftwareVolume.routeName) elgato"))
+        let back = try XCTUnwrap(factory.runningVolume.first)
+        XCTAssertEqual(back.deviceUID, "monitor")
+        scheduler.advance(by: RoutingManager.switchCoverTime)
+        XCTAssertFalse(back.isStopped)
+        system.processes = [player(false)]
+        system.notifyProcesses()
+        XCTAssertTrue(back.isStopped)
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+    }
+
+    func testSwitchAtFullVolumeWithoutSoundNeedsNoCover() {
+        system.processes = [player(false)]
+        store.stored = AppRoutingSettings()
+        let manager = makeManager()
+        manager.setOutput(app: "com.example.player", deviceUID: "elgato")
+        XCTAssertEqual(system.defaultUID, "elgato")
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+    }
+
+    func testCoverThatCannotStartIsNotAnError() {
+        system.processes = [player(true)]
+        store.stored = AppRoutingSettings()
+        factory.failVolumeRoute = true
+        let manager = makeManager()
+        manager.setOutput(app: "com.example.player", deviceUID: "elgato")
+        XCTAssertEqual(manager.softwareVolumeState, .off)
+        scheduler.advance(by: 60)
+        XCTAssertEqual(manager.softwareVolumeState, .off)
+        XCTAssertTrue(factory.runningVolume.isEmpty)
+    }
+
     /// An alert on the silent display would stop the playing one.
     func testSystemSoundsFollowThePlayingDisplayAndComeBack() {
         system.systemSoundUID = "monitor"

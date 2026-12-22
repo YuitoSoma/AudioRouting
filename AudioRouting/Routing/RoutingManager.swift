@@ -117,6 +117,9 @@ final class RoutingManager {
     /// Pending while the volume route is silent for an app that joins or leaves it.
     @ObservationIgnored private var volumeDip: ScheduledTask?
     @ObservationIgnored private var defaultSwitch: (uid: String, time: TimeInterval)?
+    /// The volume route runs although the volume is 100: see `coverSwitch`.
+    @ObservationIgnored private var coversSwitch = false
+    @ObservationIgnored private var coverCheck: ScheduledTask?
     @ObservationIgnored private var linkRestarts: [String: TimeInterval] = [:]
     @ObservationIgnored private var heldDisplays: [String: ScheduledTask] = [:]
     /// When the set of devices last changed, or this app changed the default output.
@@ -433,7 +436,9 @@ final class RoutingManager {
 
     /// A display that just got its audio link needs a moment to lock on to the signal. Routes to it
     /// stay silent for this long; the app needs about as long to move its sound there.
-    static let displaySettleTime: TimeInterval = 0.3
+    /// The link of the display that was left is prepared within this time as well (0.2-0.4 s after
+    /// the switch), so that never happens while the sound comes in.
+    static let displaySettleTime: TimeInterval = 0.8
     /// For this long after the switch, a route to the display counts as part of the switch.
     static let displaySwitchTime: TimeInterval = 1
 
@@ -441,6 +446,35 @@ final class RoutingManager {
         guard device.isDisplay else { return 0 }
         let switched = defaultSwitch.map { $0.uid == device.uid && scheduler.now - $0.time < Self.displaySwitchTime } ?? false
         return switched || isRestarting(device.uid) ? Self.displaySettleTime : 0
+    }
+
+    /// Apps restart their sound during a switch, so silence means nothing for this long.
+    static let switchCoverTime: TimeInterval = 5
+
+    /// At volume 100 no route touches the sound, so nothing could keep it silent while the display
+    /// settles, or fade it. The volume route does that after a switch, and stays until nothing plays:
+    /// taking it away earlier would be heard.
+    private func coverSwitch(to device: AudioOutputDevice) {
+        defaultSwitch = (device.uid, scheduler.now)
+        guard device.isDisplay, processMonitor.processes.contains(where: \.isRunningOutput) else { return }
+        coversSwitch = true
+        coverCheck?.cancel()
+        coverCheck = scheduler.schedule(after: Self.switchCoverTime) { [weak self] in
+            self?.coverCheck = nil
+            self?.reconcile()
+        }
+    }
+
+    private func endCoverIfQuiet() {
+        guard coversSwitch, coverCheck == nil else { return }
+        let routed = Set(activeRoutes.values.flatMap(\.processObjectIDs))
+        coversSwitch = processMonitor.processes.contains { $0.isRunningOutput && !routed.contains($0.objectID) }
+    }
+
+    private func dropCover() {
+        coverCheck?.cancel()
+        coverCheck = nil
+        coversSwitch = false
     }
 
     private func holdRoutes(to uid: String, for time: TimeInterval) {
@@ -474,7 +508,7 @@ final class RoutingManager {
     /// The user picked another default output in macOS: it counts as their latest choice.
     private func noticeDefaultOutputChoice() {
         let uid = deviceMonitor.defaultOutputUID
-        if uid != lastDefaultUID, let uid { defaultSwitch = (uid, scheduler.now) }
+        if uid != lastDefaultUID, let device = uid.flatMap(deviceMonitor.device(uid:)) { coverSwitch(to: device) }
         defer { lastDefaultUID = uid }
         guard uid != lastDefaultUID, let uid, scheduler.now - lastSystemChange >= Self.defaultOutputSettleTime else { return }
         var updated = settings
@@ -540,7 +574,7 @@ final class RoutingManager {
             logger.notice("default output -> \(device.name, privacy: .public)\(displaced == nil ? "" : " (standing in)", privacy: .public)")
             lastSystemChange = scheduler.now
             lastDefaultUID = device.uid
-            defaultSwitch = (device.uid, scheduler.now)
+            coverSwitch(to: device)
         }
         guard settings.displacedDefaultUID != displaced else { return }
         settings.displacedDefaultUID = displaced
@@ -555,7 +589,8 @@ final class RoutingManager {
         for (bundleID, router) in routers {
             router.setGain(gain(for: bundleID))
         }
-        guard SoftwareVolume.isNeeded(volume: settings.softwareVolume, muted: settings.softwareMuted) else {
+        endCoverIfQuiet()
+        guard isVolumeNeeded || (coversSwitch && permissionStatus == .authorized) else {
             stopVolumeRoute()
             clearVolumeFailure()
             softwareVolumeState = .off
@@ -579,6 +614,7 @@ final class RoutingManager {
         let excluded = Array(Set(activeRoutes.values.flatMap(\.processObjectIDs))).sorted()
         if let route = volumeRoute, volumeRouteDeviceUID == uid, !rebuild {
             if volumeDip == nil { route.setGain(gain) }
+            softwareVolumeState = isVolumeNeeded ? .on(deviceUID: uid) : .off
             guard excluded != volumeRouteExcluded else { return }
             do {
                 try route.updateProcesses(excluded)
@@ -610,12 +646,18 @@ final class RoutingManager {
             volumeRouteExcluded = excluded
             volumeRouteToken = token
             volumeRouteStartTime = scheduler.now
-            softwareVolumeState = .on(deviceUID: device.uid)
+            softwareVolumeState = isVolumeNeeded ? .on(deviceUID: device.uid) : .off
         } catch {
             logger.error("start volume route -> \(device.uid, privacy: .public): \(error, privacy: .public)")
             stopVolumeRoute()
-            recordVolumeFailure(Self.userMessage(error), deviceUID: device.uid)
+            dropCover()
+            // Without a volume to apply, the sound is fine without the route.
+            if isVolumeNeeded { recordVolumeFailure(Self.userMessage(error), deviceUID: device.uid) }
         }
+    }
+
+    private var isVolumeNeeded: Bool {
+        SoftwareVolume.isNeeded(volume: settings.softwareVolume, muted: settings.softwareMuted)
     }
 
     /// The gain of the Mac-wide software volume (1 at 100 and not muted).
@@ -643,6 +685,9 @@ final class RoutingManager {
         stopVolumeRoute()
         // Expected: it comes back as soon as the restart is done.
         if isRestarting(deviceUID) {
+            reconcile()
+        } else if !isVolumeNeeded {
+            dropCover()
             reconcile()
         } else if hasRunIO, ranFor >= Self.stableRunTime {
             volumeAttempts = 0
@@ -707,6 +752,7 @@ final class RoutingManager {
 
     /// Tears down every route (on quit). Settings are kept.
     func stopAll() {
+        dropCover()
         stopVolumeRoute()
         for bundleID in Array(routers.keys) {
             stopRouter(bundleID: bundleID)
