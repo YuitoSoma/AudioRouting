@@ -334,6 +334,20 @@ final class ProcessRouter: ActiveAudioRoute {
         }
     }
 
+    /// The display driver's buffer holds 0.256 s, and a stopped output may still play what is in it.
+    nonisolated static let drainTime: TimeInterval = 0.28
+
+    /// Stops the routes and waits until their devices are stopped (normally about 0.05 s).
+    static func finish(_ routers: [ProcessRouter], draining: Bool) {
+        guard !routers.isEmpty else { return }
+        if draining {
+            routers.forEach { $0.setGain(0) }
+            Thread.sleep(forTimeInterval: drainTime)
+        }
+        routers.forEach { $0.stop() }
+        if !waitForTeardowns(timeout: 0.3) { logger.notice("routes still stopping; going on without waiting") }
+    }
+
     nonisolated private static func findTap(uid: String, timeout: TimeInterval) -> AudioObjectID? {
         let deadline = ContinuousClock.now + .seconds(timeout)
         repeat {
@@ -573,5 +587,37 @@ struct ProcessRouterFactory: AudioRouteFactory {
     ) throws -> ActiveAudioRoute {
         try ProcessRouter(bundleID: SoftwareVolume.routeName, target: .allExcept(processObjectIDs), device: device,
                           gain: gain, settleTime: settleTime, onInterrupted: onInterrupted)
+    }
+
+    func holdSound() throws -> SoundHold { try MutingTap() }
+
+    func finish(_ routes: [ActiveAudioRoute], draining: Bool) {
+        ProcessRouter.finish(routes.compactMap { $0 as? ProcessRouter }, draining: draining)
+    }
+}
+
+/// A tap that mutes every other process and that nobody reads. It needs no output device.
+@MainActor
+final class MutingTap: SoundHold {
+    private(set) var tapID = AudioObjectID(kAudioObjectUnknown)
+
+    init() throws {
+        guard let own = ProcessRouter.ownProcessObject() else {
+            throw CoreAudioError(status: kAudioHardwareBadObjectError, operation: "find own audio process")
+        }
+        let tap = CATapDescription(stereoGlobalTapButExcludeProcesses: [own])
+        tap.name = "AudioRouting hold"
+        tap.muteBehavior = .muted
+        tap.isPrivate = true
+        let status = AudioHardwareCreateProcessTap(tap, &tapID)
+        guard status == noErr, tapID != kAudioObjectUnknown else {
+            throw CoreAudioError(status: status, operation: "create muting tap")
+        }
+    }
+
+    func release() {
+        guard tapID != kAudioObjectUnknown else { return }
+        AudioHardwareDestroyProcessTap(tapID)
+        tapID = AudioObjectID(kAudioObjectUnknown)
     }
 }

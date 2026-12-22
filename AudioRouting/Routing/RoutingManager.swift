@@ -16,6 +16,12 @@ protocol ActiveAudioRoute: AnyObject {
     var hasRunIO: Bool { get }
 }
 
+/// Keeps every app silent, whatever its output does, until it is released.
+@MainActor
+protocol SoundHold: AnyObject {
+    func release()
+}
+
 /// Starts a route for a set of process objects to one device. The real one is ProcessRouter.
 @MainActor
 protocol AudioRouteFactory {
@@ -32,6 +38,12 @@ protocol AudioRouteFactory {
         excluding processObjectIDs: [AudioObjectID], device: AudioOutputDevice, gain: Float32, settleTime: TimeInterval,
         onInterrupted: @escaping @MainActor () -> Void
     ) throws -> ActiveAudioRoute
+
+    func holdSound() throws -> SoundHold
+
+    /// Stops the routes and returns once their output no longer runs for them. With `draining`,
+    /// they first play silence until nothing else is left in the output's buffer.
+    func finish(_ routes: [ActiveAudioRoute], draining: Bool)
 }
 
 /// What the menu shows for one app.
@@ -104,6 +116,8 @@ final class RoutingManager {
     @ObservationIgnored var onDeviceSetChange: (@MainActor () -> Void)?
     /// Called right before the default output moves to a display.
     @ObservationIgnored var prepareDisplay: (@MainActor (_ device: AudioOutputDevice, _ takesOver: Bool) -> Void)?
+    /// Blocks until nothing plays to the display any more, or a short timeout.
+    @ObservationIgnored var waitUntilIdle: (@MainActor (_ deviceUID: String) -> Void)?
 
     @ObservationIgnored let deviceMonitor: AudioDeviceMonitor
     @ObservationIgnored let processMonitor: AudioProcessMonitor
@@ -120,6 +134,8 @@ final class RoutingManager {
     /// The volume route could not run at volume 100, where it is only a precaution; not tried
     /// again on this output until the outputs change or the display's audio is repaired.
     @ObservationIgnored private var standbyFailedUID: String?
+    @ObservationIgnored private var soundHold: SoundHold?
+    @ObservationIgnored private var soundHoldEnd: ScheduledTask?
     @ObservationIgnored private var linkRestarts: [String: TimeInterval] = [:]
     @ObservationIgnored private var heldDisplays: [String: ScheduledTask] = [:]
     /// When the set of devices last changed, or this app changed the default output.
@@ -171,6 +187,7 @@ final class RoutingManager {
         deviceMonitor.onDefaultOutputMoving = { [weak self] uid in
             guard let self, self.volumeRouteDeviceUID != uid else { return }
             self.volumeRoute?.setGain(0)
+            if let old = self.volumeRouteDeviceUID { self.clearDisplay(old, for: uid, draining: false) }
         }
         processMonitor.onChange = { [weak self] in self?.reconcile() }
         rememberDeviceNames()
@@ -457,6 +474,54 @@ final class RoutingManager {
             && competingDisplays.count > 1 && competingDisplays.contains { $0.uid == uid }
     }
 
+    /// How long all apps stay silent after a display was cleared: until the new route runs, whose
+    /// own silence (`displaySettleTime`) takes over.
+    static let soundHoldTime: TimeInterval = 0.5
+
+    /// Two displays must not run at the same time, not even while the sound moves: the one that
+    /// starts takes the link, and the other one's transfer hangs in the middle, which is heard as a
+    /// crackle. So everything of ours on the old display ends before the new one starts. The apps
+    /// stay on it until the default output moves; the hold keeps them from being heard.
+    @discardableResult
+    private func clearDisplay(_ uid: String, for next: String, draining: Bool) -> Bool {
+        let displays = Set(competingDisplays.map(\.uid))
+        guard uid != next, displays.contains(uid), displays.contains(next),
+              processMonitor.processes.contains(where: \.isRunningOutput) else { return false }
+        var routes = activeRoutes.values.filter { $0.deviceUID == uid }.compactMap { routers[$0.bundleID] }
+        if volumeRouteDeviceUID == uid, let volumeRoute { routes.append(volumeRoute) }
+        guard !routes.isEmpty else { return false }
+        do {
+            let hold = try factory.holdSound()
+            soundHold?.release()
+            soundHold = hold
+        } catch {
+            // Without it the apps would be heard at full volume; the routes end after the switch.
+            logger.error("hold sound: \(error, privacy: .public)")
+            return false
+        }
+        factory.finish(routes, draining: draining)
+        for route in activeRoutes.values where route.deviceUID == uid { _ = forgetRouter(bundleID: route.bundleID) }
+        if volumeRouteDeviceUID == uid { stopVolumeRoute() }
+        soundHoldEnd?.cancel()
+        soundHoldEnd = scheduler.schedule(after: Self.soundHoldTime) { [weak self] in self?.releaseSound() }
+        return true
+    }
+
+    /// macOS moves the apps' own (now silent) output to the new display before it has left the old
+    /// one, so by itself that would make both run for up to 0.03 s. A stop at the Mac's own output
+    /// in between gives the old display time to end.
+    private func parkApps(leaving uid: String) {
+        guard let own = deviceMonitor.devices.first(where: { $0.uid.hasPrefix("BuiltIn") }), deviceMonitor.setDefaultOutput(own) else { return }
+        waitUntilIdle?(uid)
+    }
+
+    private func releaseSound() {
+        soundHoldEnd?.cancel()
+        soundHoldEnd = nil
+        soundHold?.release()
+        soundHold = nil
+    }
+
     private func holdRoutes(to uid: String, for time: TimeInterval) {
         heldDisplays[uid]?.cancel()
         heldDisplays[uid] = scheduler.schedule(after: time) { [weak self] in
@@ -550,8 +615,13 @@ final class RoutingManager {
         if device.uid != deviceMonitor.defaultOutputUID {
             // Fades out while the display is prepared, instead of breaking off when the apps move.
             if volumeRouteDeviceUID != device.uid { volumeRoute?.setGain(0) }
+            let leaving = deviceMonitor.defaultOutputUID
+            if let leaving, clearDisplay(leaving, for: device.uid, draining: true) { parkApps(leaving: leaving) }
             if device.isDisplay { prepareDisplay?(device, previousDisplay != nil && previousDisplay != device.uid) }
-            guard deviceMonitor.setDefaultOutput(device) else { return }
+            guard deviceMonitor.setDefaultOutput(device) else {
+                if let old = leaving.flatMap(deviceMonitor.device(uid:)), old.uid != deviceMonitor.defaultOutputUID { _ = deviceMonitor.setDefaultOutput(old) }
+                return
+            }
             logger.notice("default output -> \(device.name, privacy: .public)\(displaced == nil ? "" : " (standing in)", privacy: .public)")
             lastSystemChange = scheduler.now
             lastDefaultUID = device.uid
@@ -732,6 +802,7 @@ final class RoutingManager {
     /// Tears down every route (on quit). Settings are kept.
     func stopAll() {
         stopVolumeRoute()
+        releaseSound()
         for bundleID in Array(routers.keys) {
             stopRouter(bundleID: bundleID)
         }

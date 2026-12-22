@@ -127,6 +127,25 @@ final class MockRouteFactory: AudioRouteFactory {
 
     struct Failure: Error {}
 
+    final class Hold: SoundHold {
+        let onRelease: () -> Void
+        init(onRelease: @escaping () -> Void) { self.onRelease = onRelease }
+        func release() { onRelease() }
+    }
+
+    var failHold = false
+
+    func holdSound() throws -> SoundHold {
+        if failHold { throw Failure() }
+        events.append("hold")
+        return Hold { [weak self] in self?.events.append("release") }
+    }
+
+    func finish(_ routes: [ActiveAudioRoute], draining: Bool) {
+        if draining { routes.forEach { $0.setGain(0) } }
+        routes.forEach { $0.stop() }
+    }
+
     private(set) var started: [Route] = []
     private(set) var events: [String] = [] {
         didSet { if let last = events.last { onEvent?(last) } }

@@ -95,20 +95,46 @@ final class DCPDisplayAudioHardware: DisplayAudioHardware {
         do {
             let streams: [AudioStreamID] = try CoreAudioProperty.array(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput)
             guard let stream = streams.first else { return false }
-            let original = try CoreAudioProperty.value(stream, kAudioStreamPropertyPhysicalFormat, initial: AudioStreamBasicDescription())
+            let current = try CoreAudioProperty.value(stream, kAudioStreamPropertyPhysicalFormat, initial: AudioStreamBasicDescription())
+            let uid = try CoreAudioProperty.string(device, kAudioDevicePropertyDeviceUID)
             let available: [AudioStreamRangedDescription] = try CoreAudioProperty.array(stream, kAudioStreamPropertyAvailablePhysicalFormats)
+            let bits = FormatMemory.originalBits(current: Int(current.mBitsPerChannel), last: memory(uid), now: Date().timeIntervalSince1970)
+            var original = current
+            if bits != Int(current.mBitsPerChannel), let found = available.map(\.mFormat).first(where: {
+                $0.mFormatID == current.mFormatID && $0.mSampleRate == current.mSampleRate
+                    && $0.mChannelsPerFrame == current.mChannelsPerFrame && Int($0.mBitsPerChannel) == bits
+            }) {
+                logger.notice("display link: format was left at \(current.mBitsPerChannel, privacy: .public) bit; going back to \(bits, privacy: .public)")
+                original = found
+            }
             guard let other = otherFormat(than: original, in: available.map(\.mFormat)) else {
                 logger.error("display link: no other format to switch to")
                 return false
             }
+            var entry = FormatMemory(original: Int(original.mBitsPerChannel), other: Int(other.mBitsPerChannel), restoredAt: nil)
+            remember(entry, uid)
             let changed = set(other, on: stream)
             let restored = set(original, on: stream) || set(original, on: stream)
+            if restored {
+                entry.restoredAt = Date().timeIntervalSince1970
+                remember(entry, uid)
+            }
             logger.notice("display link restart: changed \(changed, privacy: .public), restored \(restored, privacy: .public)")
             return changed && restored
         } catch {
             logger.error("display link restart: \(error, privacy: .public)")
             return false
         }
+    }
+
+    private nonisolated static func memoryKey(_ uid: String) -> String { "DisplayFormat " + uid }
+
+    private nonisolated static func memory(_ uid: String) -> FormatMemory? {
+        UserDefaults.standard.data(forKey: memoryKey(uid)).flatMap { try? JSONDecoder().decode(FormatMemory.self, from: $0) }
+    }
+
+    private nonisolated static func remember(_ entry: FormatMemory, _ uid: String) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(entry), forKey: memoryKey(uid))
     }
 
     /// Another bit depth at the same sample rate, so apps see no sample rate change.
@@ -135,5 +161,24 @@ final class DCPDisplayAudioHardware: DisplayAudioHardware {
             usleep(50_000)
         }
         return false
+    }
+}
+
+/// The last format change of a display. If it was cut short (the app was closed, the cable pulled),
+/// or the next one comes before Core Audio has settled, the display reports the temporary format;
+/// taking that for the original would leave it at 16 bit for good.
+struct FormatMemory: Codable, Equatable, Sendable {
+    static let settleTime: TimeInterval = 10
+
+    var original: Int
+    var other: Int
+    /// Nil while the change is under way.
+    var restoredAt: TimeInterval?
+
+    /// The bit depth to go back to after a change.
+    static func originalBits(current: Int, last: FormatMemory?, now: TimeInterval) -> Int {
+        guard let last, current == last.other else { return current }
+        guard let restoredAt = last.restoredAt else { return last.original }
+        return now - restoredAt < settleTime ? last.original : current
     }
 }

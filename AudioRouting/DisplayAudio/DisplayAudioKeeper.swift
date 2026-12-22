@@ -131,6 +131,20 @@ final class DisplayAudioKeeper {
         hardware.waitForRestarts(timeout: Self.prepareTimeout)
     }
 
+    /// How long a switch waits for the display that is left; normally it takes about 0.05 s.
+    static let idleTimeout: TimeInterval = 0.3
+
+    func waitUntilIdle(_ deviceUID: String) {
+        let deadline = ContinuousClock.now + .seconds(Self.idleTimeout)
+        while hardware.sample(deviceUID: deviceUID)?.isRunning == true {
+            guard ContinuousClock.now < deadline else {
+                logger.notice("\(deviceUID, privacy: .public): still in use while the sound moves on")
+                return
+            }
+            usleep(3_000)
+        }
+    }
+
     /// Returns true if nothing needs watching until a display starts playing.
     @discardableResult
     func check() -> Bool {

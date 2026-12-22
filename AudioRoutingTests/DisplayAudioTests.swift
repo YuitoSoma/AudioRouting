@@ -582,6 +582,75 @@ final class OneDisplayTests: XCTestCase {
         XCTAssertEqual(manager.softwareVolumeState, .off)
     }
 
+    /// Two displays running at once, however briefly, makes the older one crackle.
+    func testOldDisplayEndsBeforeTheNewOneStarts() throws {
+        system.processes = [AudioProcess(objectID: 70, pid: 700, bundleID: "com.example.player", isRunningOutput: true)]
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        let manager = makeManager()
+        let name = SoftwareVolume.routeName
+        let before = factory.events.count
+        var preparedAfter: [String] = []
+        manager.prepareDisplay = { [factory] _, _ in preparedAfter = Array(factory!.events.dropFirst(before)) }
+        manager.setOutput(app: "com.example.player", deviceUID: "elgato")
+        XCTAssertEqual(preparedAfter, ["mute \(name) monitor", "hold", "stop \(name) monitor"])
+        XCTAssertEqual(Array(factory.events.dropFirst(before)), preparedAfter + ["start \(name) elgato"])
+        scheduler.advance(by: RoutingManager.soundHoldTime)
+        XCTAssertEqual(factory.events.last, "release")
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["elgato"])
+        XCTAssertLessThan(RoutingManager.soundHoldTime, RoutingManager.displaySettleTime)
+
+        // Chosen in macOS: as soon as it is seen.
+        scheduler.advance(by: 10)
+        let next = factory.events.count
+        system.defaultUID = "monitor"
+        system.notifyDevices()
+        XCTAssertEqual(Array(factory.events.dropFirst(next).prefix(4)),
+                       ["mute \(name) elgato", "hold", "stop \(name) elgato", "start \(name) monitor"])
+        manager.stopAll()
+        XCTAssertEqual(factory.events.last, "release", "nothing stays silent after quitting")
+    }
+
+    /// The apps leave the old display before they arrive at the new one.
+    func testAppsAreParkedOnTheMacsOwnOutputInBetween() {
+        system.devices.append(.mock(4, "BuiltInSpeakerDevice"))
+        system.processes = [AudioProcess(objectID: 70, pid: 700, bundleID: "com.example.player", isRunningOutput: true)]
+        store.stored = AppRoutingSettings()
+        let manager = makeManager()
+        var waited: [String] = []
+        manager.waitUntilIdle = { [system] in waited.append("\($0) \(system!.defaultUID ?? "")") }
+        manager.setOutput(app: "com.example.player", deviceUID: "elgato")
+        XCTAssertEqual(system.defaultChanges, ["BuiltInSpeakerDevice", "elgato"])
+        XCTAssertEqual(waited, ["monitor BuiltInSpeakerDevice"])
+        XCTAssertEqual(manager.deviceMonitor.defaultOutputUID, "elgato")
+        XCTAssertEqual(store.stored.displacedDefaultUID, "monitor")
+        // In silence there is nothing to keep apart.
+        system.processes = [AudioProcess(objectID: 70, pid: 700, bundleID: "com.example.player", isRunningOutput: false)]
+        system.notifyProcesses()
+        manager.revertToDefault(app: "com.example.player")
+        XCTAssertEqual(system.defaultChanges.last, "monitor")
+        XCTAssertEqual(system.defaultChanges.count, 3)
+    }
+
+    func testSwitchWithoutTheHoldStillWorks() {
+        system.processes = [AudioProcess(objectID: 70, pid: 700, bundleID: "com.example.player", isRunningOutput: true)]
+        store.stored = AppRoutingSettings(softwareVolume: 50)
+        factory.failHold = true
+        let manager = makeManager()
+        manager.setOutput(app: "com.example.player", deviceUID: "elgato")
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["elgato"])
+        XCTAssertFalse(factory.events.contains("release"))
+    }
+
+    func testTemporaryFormatIsNotTakenForTheOriginal() {
+        func bits(_ current: Int, _ last: FormatMemory?) -> Int { FormatMemory.originalBits(current: current, last: last, now: 1000) }
+        XCTAssertEqual(bits(24, nil), 24)
+        XCTAssertEqual(bits(16, FormatMemory(original: 24, other: 16, restoredAt: nil)), 24, "cut short")
+        XCTAssertEqual(bits(16, FormatMemory(original: 24, other: 16, restoredAt: 995)), 24, "read too early")
+        XCTAssertEqual(bits(16, FormatMemory(original: 24, other: 16, restoredAt: 900)), 16, "chosen by the user since")
+        XCTAssertEqual(bits(24, FormatMemory(original: 24, other: 16, restoredAt: nil)), 24)
+        XCTAssertEqual(bits(20, FormatMemory(original: 24, other: 16, restoredAt: nil)), 20)
+    }
+
     /// An alert on the silent display would stop the playing one.
     func testSystemSoundsFollowThePlayingDisplayAndComeBack() {
         system.systemSoundUID = "monitor"
@@ -639,8 +708,9 @@ final class OneDisplayTests: XCTestCase {
         system.defaultUID = "monitor"
         system.notifyDevices()
         scheduler.advance(by: 1)
-        XCTAssertEqual(route.gain, 0.25, accuracy: 0.0001)
-        XCTAssertFalse(route.isStopped)
+        XCTAssertEqual(factory.runningVolume.map(\.deviceUID), ["monitor"])
+        XCTAssertEqual(factory.runningVolume.map(\.gain), [0.25])
+        XCTAssertEqual(factory.events.last, "release")
     }
 
     func testOtherOutputsAreNotHeldBackAndAnUnfinishedRestartGivesUp() throws {

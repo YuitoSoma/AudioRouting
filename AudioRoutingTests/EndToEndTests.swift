@@ -46,6 +46,9 @@ final class EndToEndTests: XCTestCase {
             try start(SoftwareVolume.routeName, .allExcept(processObjectIDs), device, gain, settleTime, onInterrupted)
         }
 
+        func holdSound() throws -> SoundHold { try ProcessRouterFactory().holdSound() }
+        func finish(_ routes: [ActiveAudioRoute], draining: Bool) { ProcessRouterFactory().finish(routes, draining: draining) }
+
         private func start(_ name: String, _ target: TapTarget, _ device: AudioOutputDevice, _ gain: Float32, _ settleTime: TimeInterval,
                            _ onInterrupted: @escaping @MainActor () -> Void) throws -> ProcessRouter {
             let router = try ProcessRouter(bundleID: name, target: target, device: device, gain: gain, settleTime: settleTime,
