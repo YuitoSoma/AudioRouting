@@ -89,6 +89,37 @@ final class SupportTests: XCTestCase {
                        "デバイスが見つかりません（外れた可能性があります）（OSStatus 560227702 '!dev'）")
     }
 
+    // MARK: ObjectInfoCache
+
+    func testObjectInfoIsReadOncePerObject() {
+        var cache = ObjectInfoCache<String>()
+        var reads = 0
+        let read = { (id: UInt32) -> String? in reads += 1; return "object \(id)" }
+        XCTAssertEqual(cache.value(for: 7) { read(7) }, "object 7")
+        XCTAssertEqual(cache.value(for: 7) { read(7) }, "object 7")
+        XCTAssertEqual(reads, 1, "the second time comes from the cache")
+    }
+
+    func testFailedReadIsTriedAgain() {
+        var cache = ObjectInfoCache<String>()
+        XCTAssertNil(cache.value(for: 3) { nil })
+        XCTAssertEqual(cache.value(for: 3) { "late" }, "late", "an object that could not be read yet is asked again")
+        XCTAssertEqual(cache.value(for: 4, keep: { !$0.isEmpty }) { "" }, "")
+        XCTAssertEqual(cache.value(for: 4, keep: { !$0.isEmpty }) { "known" }, "known", "a value turned down is not kept")
+        XCTAssertEqual(cache.value(for: 4) { "other" }, "known")
+    }
+
+    func testObjectsNoLongerListedAreForgotten() {
+        var cache = ObjectInfoCache<String>()
+        _ = cache.value(for: 1) { "a" }
+        _ = cache.value(for: 2) { "b" }
+        cache.retain([2, 5])
+        XCTAssertEqual(cache.count, 1)
+        XCTAssertEqual(cache.value(for: 1) { "new" }, "new", "a forgotten object is read again")
+        cache.removeAll()
+        XCTAssertEqual(cache.count, 0)
+    }
+
     // MARK: AppModel
 
     func testAppModelDoesNotRouteWhileHostingTests() {

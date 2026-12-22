@@ -10,6 +10,22 @@ final class CoreAudioSystem: AudioSystem {
     private let logger = Logger(subsystem: "local.audiorouting", category: "CoreAudioSystem")
     private let ownerResolver = AppOwnerResolver()
     private let scheduler: Scheduler
+    /// What never changes for a Core Audio object (a device's UID and transport, a process's pid
+    /// and bundle ID), so a refresh asks coreaudiod only for what can change. Every property read
+    /// is a round trip to coreaudiod on the main thread; this cuts a process refresh from three per
+    /// process to one. Object IDs are only reused after coreaudiod restarts, which clears both.
+    private var deviceFacts = ObjectInfoCache<DeviceFacts>()
+    private var processFacts = ObjectInfoCache<ProcessFacts>()
+
+    private struct DeviceFacts {
+        let uid: String
+        let isDisplay: Bool
+    }
+
+    private struct ProcessFacts {
+        let pid: pid_t
+        let bundleID: String
+    }
 
     init(scheduler: Scheduler = MainQueueScheduler.shared) {
         self.scheduler = scheduler
@@ -23,13 +39,22 @@ final class CoreAudioSystem: AudioSystem {
             logger.error("device list: \(error, privacy: .public)")
             return []
         }
+        deviceFacts.retain(ids)
         return ids.compactMap { id in
-            guard hasOutputStreams(id),
-                  let uid = try? CoreAudioProperty.string(id, kAudioDevicePropertyDeviceUID),
-                  !uid.hasPrefix(AudioRoutingConstants.aggregateUIDPrefix)
+            // Our own aggregates are left out before anything else is asked about them.
+            guard let info = info(ofDevice: id),
+                  !info.uid.hasPrefix(AudioRoutingConstants.aggregateUIDPrefix),
+                  hasOutputStreams(id)
             else { return nil }
-            let name = (try? CoreAudioProperty.string(id, kAudioObjectPropertyName)) ?? uid
-            return AudioOutputDevice(objectID: id, uid: uid, name: name, hasVolumeControl: hasVolumeControl(id), isDisplay: isDisplay(id))
+            let name = (try? CoreAudioProperty.string(id, kAudioObjectPropertyName)) ?? info.uid
+            return AudioOutputDevice(objectID: id, uid: info.uid, name: name, hasVolumeControl: hasVolumeControl(id), isDisplay: info.isDisplay)
+        }
+    }
+
+    private func info(ofDevice id: AudioObjectID) -> DeviceFacts? {
+        deviceFacts.value(for: id, keep: { !$0.uid.isEmpty }) {
+            guard let uid = try? CoreAudioProperty.string(id, kAudioDevicePropertyDeviceUID) else { return nil }
+            return DeviceFacts(uid: uid, isDisplay: isDisplay(id))
         }
     }
 
@@ -42,7 +67,7 @@ final class CoreAudioSystem: AudioSystem {
         guard let id: AudioObjectID = try? CoreAudioProperty.value(
             CoreAudioProperty.systemObject, selector, initial: AudioObjectID(kAudioObjectUnknown)
         ), id != kAudioObjectUnknown else { return nil }
-        return try? CoreAudioProperty.string(id, kAudioDevicePropertyDeviceUID)
+        return info(ofDevice: id)?.uid
     }
 
     private func set(_ selector: AudioObjectPropertySelector, _ device: AudioOutputDevice) -> Bool {
@@ -65,11 +90,16 @@ final class CoreAudioSystem: AudioSystem {
             logger.error("process list: \(error, privacy: .public)")
             return []
         }
+        processFacts.retain(ids)
         let processes: [AudioProcess] = ids.compactMap { id in
-            guard let pid: pid_t = try? CoreAudioProperty.value(id, kAudioProcessPropertyPID, initial: pid_t(-1)),
-                  pid > 0
-            else { return nil }
-            let bundleID = (try? CoreAudioProperty.string(id, kAudioProcessPropertyBundleID)) ?? ""
+            // A bundle ID that is not known yet is asked for again next time.
+            guard let info = processFacts.value(for: id, keep: { !$0.bundleID.isEmpty }, read: {
+                guard let pid: pid_t = try? CoreAudioProperty.value(id, kAudioProcessPropertyPID, initial: pid_t(-1)),
+                      pid > 0
+                else { return nil }
+                return ProcessFacts(pid: pid, bundleID: (try? CoreAudioProperty.string(id, kAudioProcessPropertyBundleID)) ?? "")
+            }) else { return nil }
+            let pid = info.pid, bundleID = info.bundleID
             let running: UInt32 = (try? CoreAudioProperty.value(id, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))) ?? 0
             let owner = ownerResolver.owner(pid: pid, bundleID: bundleID)
             return AudioProcess(objectID: id, pid: pid, bundleID: bundleID, isRunningOutput: running != 0,
@@ -93,8 +123,13 @@ final class CoreAudioSystem: AudioSystem {
     }
 
     func observeServiceRestart(_ handler: @escaping @MainActor () -> Void) -> AudioObservation {
-        RetryingObservation.start(scheduler: scheduler) {
-            CoreAudioProperty.listen(CoreAudioProperty.systemObject, kAudioHardwarePropertyServiceRestarted, handler: handler)
+        RetryingObservation.start(scheduler: scheduler) { [weak self] in
+            CoreAudioProperty.listen(CoreAudioProperty.systemObject, kAudioHardwarePropertyServiceRestarted) {
+                // The new coreaudiod numbers its objects afresh.
+                self?.deviceFacts.removeAll()
+                self?.processFacts.removeAll()
+                handler()
+            }
         }
     }
 
