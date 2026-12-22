@@ -83,3 +83,28 @@ final class Debouncer {
         pending = nil
     }
 }
+
+/// Values read once per Core Audio object and kept while the object is listed. A read that
+/// fails, or whose result `keep` turns down, is not kept, so it is tried again next time.
+struct ObjectInfoCache<Info> {
+    private var values: [UInt32: Info] = [:]
+
+    var count: Int { values.count }
+
+    mutating func value(for id: UInt32, keep: (Info) -> Bool = { _ in true }, read: () -> Info?) -> Info? {
+        if let cached = values[id] { return cached }
+        guard let info = read() else { return nil }
+        if keep(info) { values[id] = info }
+        return info
+    }
+
+    /// Forgets the objects that are no longer listed.
+    mutating func retain(_ ids: [UInt32]) {
+        let listed = Set(ids)
+        values = values.filter { listed.contains($0.key) }
+    }
+
+    mutating func removeAll() {
+        values.removeAll()
+    }
+}
